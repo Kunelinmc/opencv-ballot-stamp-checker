@@ -1,12 +1,12 @@
 import unittest
+from pathlib import Path
 
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 from ballot import Field, classify_shape, find_marks, read_vote, suggest_columns
-from ballot_window import CASES, NAMES, SAMPLE, example, printed_lines_match
-from stamp_checker import SAMPLE as ROUND_SEAL_SAMPLE
+from app import CASES, NAMES, SAMPLE, example, printed_lines_match
 
 
 class BallotTests(unittest.TestCase):
@@ -62,7 +62,7 @@ class BallotTests(unittest.TestCase):
                 stamp_only = stamp.crop((525, 210, 660, 370))
                 rotated = stamp_only.rotate(angle, Image.Resampling.BICUBIC, expand=True, fillcolor="white")
                 self.assertEqual([m.kind for m in find_marks(rotated)], ["疑似方框私章"])
-        with Image.open(ROUND_SEAL_SAMPLE) as sheet:
+        with Image.open(Path(__file__).parent / "assets" / "round-seal-form.png") as sheet:
             self.assertEqual([m.kind for m in find_marks(sheet)], ["疑似圓框私章"])
         both = example("圈選章加蓋私章")
         self.assertEqual({m.kind for m in find_marks(both)}, {"圈選章", "疑似方框私章"})
