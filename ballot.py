@@ -1,10 +1,14 @@
 """Optical screening of single-choice ballots with a red, circular voting mark."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
+from itertools import combinations
+import json
 from math import cos, radians, sin
+from pathlib import Path
 
 import cv2
 import numpy as np
+from PIL import Image
 
 
 @dataclass(frozen=True)
@@ -18,6 +22,8 @@ class Mark:
     box: tuple[int, int, int, int]
     kind: str
     strength: float
+    # Ink pixels inside ``box`` (same shape as the box). Used for zone shares.
+    pixels: np.ndarray | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -193,7 +199,7 @@ def find_marks(image, blank=None):
                 kind = "圈選圖樣相符，印色待查"
             else:
                 kind = "新增深色筆跡"
-            marks.append(Mark((x, y, x+w-1, y+h-1), kind, 0))
+            marks.append(Mark((x, y, x+w-1, y+h-1), kind, 0, crop != 0))
     contours, _ = cv2.findContours(ink, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     for contour in contours:
         x, y, w, h = cv2.boundingRect(contour)
@@ -206,7 +212,7 @@ def find_marks(image, blank=None):
         level = float(np.median(strength[y:y+h, x:x+w][crop != 0]))
         if x == 0 or y == 0 or x + w == image.width or y + h == image.height:
             kind = "影像邊緣"
-        marks.append(Mark((x, y, x+w-1, y+h-1), kind, level))
+        marks.append(Mark((x, y, x+w-1, y+h-1), kind, level, crop != 0))
     return sorted(marks, key=lambda m: (m.box[1], m.box[0]))
 
 
@@ -214,15 +220,56 @@ def intersects(a, b):
     return a[0] <= b[2] and b[0] <= a[2] and a[1] <= b[3] and b[1] <= a[3]
 
 
-def read_vote(marks, fields, *, matches_blank=False, compared_blank=False):
+# A zone counts as touched when at least this share of a mark's ink lies in it.
+# Small enough to catch a stamp resting on a dividing line, large enough to
+# ignore anti-aliasing and sub-pixel alignment residue.
+ZONE_TOUCH = 0.02
+# A clear impression is attributed only when this share falls in one zone.
+ZONE_OWN = 0.6
+
+
+def zone_shares(mark, zones, count):
+    """Share of the mark's ink in each label: index 0 is outside, i is zone i."""
+    x0, y0, x1, y1 = mark.box
+    if x0 < 0 or y0 < 0 or x1 >= zones.shape[1] or y1 >= zones.shape[0]:
+        raise ValueError("印跡超出分區遮罩範圍，選票與遮罩尺寸不一致。")
+    region = zones[y0:y1+1, x0:x1+1]
+    pixels = mark.pixels
+    if pixels is None or pixels.shape != region.shape or not pixels.any():
+        pixels = np.ones(region.shape, bool)
+    counts = np.bincount(region[pixels].ravel(), minlength=count + 1)[:count + 1]
+    return counts / max(1, counts.sum())
+
+
+def read_vote(marks, fields, *, matches_blank=False, compared_blank=False, zones=None):
+    """Judge one ballot.
+
+    ``zones`` is an optional label map (0 = outside, i = ``fields[i-1]``) in the
+    same pixel grid as the marks. When given, ownership is decided by the share
+    of each mark's ink pixels per zone instead of bounding-box overlap.
+    """
+    if zones is not None and int(zones.max()) > len(fields):
+        raise ValueError("分區遮罩的區域數多於候選人欄位。")
     assignments, attributed, uncertain = [], [], []
     for mark in marks:
         box = mark.box
-        hits = tuple(f.name for f in fields if intersects(box, f.box))
+        if zones is not None:
+            shares = zone_shares(mark, zones, len(fields))
+            touched = [i for i in range(1, len(fields) + 1) if shares[i] >= ZONE_TOUCH]
+            hits = tuple(fields[i-1].name for i in touched)
+        else:
+            hits = tuple(f.name for f in fields if intersects(box, f.box))
         assignments.append(hits)
         if mark.kind != "圈選章":
             attributed.append(None)
             uncertain.append(mark.kind)
+            continue
+        if zones is not None:
+            if len(touched) == 1 and shares[touched[0]] >= ZONE_OWN:
+                attributed.append(hits[0])
+            else:
+                attributed.append(None)
+                uncertain.append("壓線、跨欄或位於欄外")
             continue
         # A clear impression may extend into an unassigned gutter or margin.
         # Any contact with two candidate boxes still requires human review.
@@ -295,3 +342,268 @@ def suggest_columns(image):
             continue
         result.append(tuple(round(z / scale) for z in (x0, y, x1, b)))
     return result
+
+
+
+# ---------------------------------------------------------------------------
+# Predefined layout: a colour-coded zone mask drawn over a blank template.
+# ---------------------------------------------------------------------------
+
+OUTSIDE = (0, 0, 0)
+ZONE_PALETTE = ((255, 0, 0), (0, 0, 255), (0, 255, 0), (255, 255, 0), (255, 0, 255),
+                (0, 255, 255), (255, 128, 0), (128, 0, 255), (0, 128, 0), (128, 0, 0))
+
+
+@dataclass(frozen=True)
+class Layout:
+    names: tuple[str, ...]
+    colors: tuple[tuple[int, int, int], ...]
+    labels: np.ndarray = field(compare=False, repr=False)  # uint8, 0 = outside
+    template: Image.Image | None = field(default=None, compare=False, repr=False)
+
+    @property
+    def size(self):
+        return self.labels.shape[1], self.labels.shape[0]
+
+    def fields(self):
+        """Bounding box of each zone, for display and for the legacy box rules."""
+        result = []
+        for i, name in enumerate(self.names, 1):
+            ys, xs = np.nonzero(self.labels == i)
+            result.append(Field(name, (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))))
+        return result
+
+    def tint(self, image, alpha=0.16):
+        """Image with each candidate zone lightly washed in its mask colour."""
+        rgb = np.asarray(image.convert("RGB")).astype(np.float32)
+        palette = np.array([(0, 0, 0), *self.colors], np.float32)
+        inside = self.labels > 0
+        rgb[inside] = rgb[inside] * (1 - alpha) + palette[self.labels[inside]] * alpha
+        return Image.fromarray(rgb.round().astype(np.uint8))
+
+
+def parse_color(value):
+    text = value.strip().lstrip("#")
+    if len(text) != 6:
+        raise ValueError(f"顏色須為 #RRGGBB：{value}")
+    return tuple(int(text[i:i+2], 16) for i in (0, 2, 4))
+
+
+def zones_from_mask(mask, colors):
+    """Label map from an RGB mask. Any colour other than black or a zone colour is an error."""
+    rgb = np.asarray(mask.convert("RGB"))
+    labels = np.zeros(rgb.shape[:2], np.uint8)
+    known = np.all(rgb == OUTSIDE, axis=2)
+    for i, color in enumerate(colors, 1):
+        hit = np.all(rgb == color, axis=2)
+        if not hit.any():
+            raise ValueError(f"遮罩中找不到第 {i} 區的顏色 #{bytes(color).hex().upper()}。")
+        labels[hit] = i
+        known |= hit
+    if not known.all():
+        stray = int(np.count_nonzero(~known))
+        raise ValueError(f"遮罩有 {stray} 個像素不是黑色或指定的分區顏色。"
+                         "請關閉反鋸齒或柔邊筆刷，並存成 PNG（不可用 JPEG）。")
+    return labels
+
+
+def load_layout(path):
+    """Read a layout JSON: {"template": ..., "mask": ..., "zones": [{"color", "name"}, ...]}."""
+    path = Path(path)
+    spec = json.loads(path.read_text(encoding="utf-8"))
+    zones = spec.get("zones") or []
+    names = tuple(str(z["name"]).strip() for z in zones)
+    colors = tuple(parse_color(z["color"]) for z in zones)
+    if not names or not all(names) or len(set(names)) != len(names):
+        raise ValueError("分區設定須列出至少一位、且名稱互不相同的候選人。")
+    if len(set(colors)) != len(colors) or OUTSIDE in colors:
+        raise ValueError("各分區顏色須互不相同，且不可使用代表欄外的黑色。")
+    with Image.open(path.parent / spec["mask"]) as source:
+        labels = zones_from_mask(source, colors)
+    template = None
+    if spec.get("template"):
+        with Image.open(path.parent / spec["template"]) as source:
+            template = source.convert("RGB")
+        if template.size != (labels.shape[1], labels.shape[0]):
+            raise ValueError("分區遮罩與空白票樣的像素尺寸須相同。")
+    return Layout(names, colors, labels, template)
+
+
+def save_layout(path, names, boxes, template_name, inset=3):
+    """Write a first-draft mask (one rectangle per box) and its layout JSON."""
+    path = Path(path)
+    template_path = path.parent / template_name
+    mask_path = path.with_name(path.stem.replace("-layout", "-zones") + ".png")
+    if mask_path in (path, template_path):
+        mask_path = path.with_name(path.stem + "-zones.png")
+    for a, b in combinations((template_path, path, mask_path), 2):
+        if a.resolve() == b.resolve() or (a.exists() and b.exists() and a.samefile(b)):
+            raise ValueError("空白票樣、分區設定與遮罩須使用三個不同的檔案。")
+    with Image.open(template_path) as source:
+        size = source.size
+    if len(boxes) > len(ZONE_PALETTE):
+        raise ValueError(f"最多支援 {len(ZONE_PALETTE)} 個分區。")
+    mask = np.zeros((size[1], size[0], 3), np.uint8)
+    for (x0, y0, x1, y1), color in zip(boxes, ZONE_PALETTE):
+        mask[y0+inset:y1-inset+1, x0+inset:x1-inset+1] = color
+    Image.fromarray(mask).save(mask_path)
+    spec = {
+        "template": template_name,
+        "mask": mask_path.name,
+        "zones": [{"color": "#" + bytes(c).hex().upper(), "name": n}
+                  for n, c in zip(names, ZONE_PALETTE)],
+    }
+    path.write_text(json.dumps(spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return mask_path
+
+
+# ---------------------------------------------------------------------------
+# Registration of a scanned ballot onto the blank template.
+# ---------------------------------------------------------------------------
+
+ALIGN_MIN_SCORE = 0.85
+
+
+@dataclass(frozen=True)
+class Alignment:
+    image: Image.Image | None      # scan resampled into template pixels
+    matrix: np.ndarray | None      # 3x3, template coordinates -> scan coordinates
+    score: float                   # share of printed template edges found in the result
+    message: str
+    incomplete: bool = False       # part of the required area lies outside the scan
+
+    @property
+    def ok(self):
+        return self.image is not None
+
+
+def flatten_paper(rgb):
+    """Grey image with red ink removed and uneven lighting (shadows) divided out."""
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    k = max(15, round(max(gray.shape) / 70)) | 1
+    disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    background = cv2.GaussianBlur(cv2.morphologyEx(gray, cv2.MORPH_CLOSE, disk), (0, 0), k / 2)
+    ink = cv2.dilate(red_ink(rgb)[0], np.ones((3, 3), np.uint8)) != 0
+    gray = np.where(ink, background, gray)
+    flat = gray.astype(np.float32) / np.maximum(background, 1).astype(np.float32) * 255
+    return np.clip(flat, 0, 255).astype(np.uint8)
+
+
+def printed_edges(flat):
+    dark = (flat < 150).astype(np.uint8) * 255
+    return cv2.Canny(dark, 40, 100)
+
+
+def edge_agreement(flat_template, flat_image, tolerance=2):
+    """Share of the template's printed edges lying within ``tolerance`` px of the image's."""
+    reference = printed_edges(flat_template)
+    total = cv2.countNonZero(reference)
+    if total < 40:
+        return 0.0
+    size = 2 * tolerance + 1
+    near = cv2.dilate(printed_edges(flat_image), np.ones((size, size), np.uint8))
+    return cv2.countNonZero(reference & near) / total
+
+
+def _scaled(gray, limit=1600):
+    s = min(1.0, limit / max(gray.shape))
+    if s < 1:
+        gray = cv2.resize(gray, (round(gray.shape[1]*s), round(gray.shape[0]*s)),
+                          interpolation=cv2.INTER_AREA)
+    return gray, s
+
+
+def _feature_homography(small_image, small_template):
+    """Template -> image homography from ORB matches, or None."""
+    orb = cv2.ORB_create(6000)
+    k1, d1 = orb.detectAndCompute(small_template, None)
+    k2, d2 = orb.detectAndCompute(small_image, None)
+    if d1 is None or d2 is None or len(k1) < 12 or len(k2) < 12:
+        return None
+    pairs = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(d1, d2, k=2)
+    good = [p[0] for p in pairs if len(p) == 2 and p[0].distance < 0.8 * p[1].distance]
+    if len(good) < 12:
+        return None
+    src = np.float32([k1[m.queryIdx].pt for m in good])
+    dst = np.float32([k2[m.trainIdx].pt for m in good])
+    matrix, inliers = cv2.findHomography(src, dst, cv2.RANSAC, 4.0)
+    if matrix is None or int(inliers.sum()) < 12:
+        return None
+    return matrix
+
+
+def _refine_ecc(small_image, small_template, matrix):
+    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 50, 1e-5)
+    t = cv2.GaussianBlur(small_template, (5, 5), 0).astype(np.float32)
+    i = cv2.GaussianBlur(small_image, (5, 5), 0).astype(np.float32)
+    try:
+        _, refined = cv2.findTransformECC(t, i, matrix.astype(np.float32),
+                                          cv2.MOTION_HOMOGRAPHY, criteria, None, 5)
+    except cv2.error:
+        return matrix
+    return refined.astype(np.float64)
+
+
+def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None):
+    """Warp a scanned ballot into the template's pixel grid.
+
+    Uses ORB feature matching (robust to large shifts, rotation and scale)
+    followed by ECC refinement (sub-pixel), on lighting-flattened grey images
+    with red ink removed so the votes themselves do not steer the fit. The
+    scan must cover every nonzero zone pixel (the whole template if omitted).
+    """
+    rgb = np.asarray(image.convert("RGB"))
+    ref = np.asarray(template.convert("RGB"))
+    if zones is not None and zones.shape != ref.shape[:2]:
+        raise ValueError("分區遮罩與空白票樣的像素尺寸須相同。")
+    flat_image, flat_template = flatten_paper(rgb), flatten_paper(ref)
+    if image.size == template.size:
+        # Most scans from a fixed scanner are already registered: keep the
+        # original pixels (no resampling blur) when the printing lines up.
+        score = edge_agreement(flat_template, flat_image, tolerance=1)
+        if score >= 0.99:
+            return Alignment(image.convert("RGB"), np.eye(3), score,
+                             f"影像已與空白票樣對齊，印刷框線吻合 {score:.0%}。")
+    small_image, si = _scaled(flat_image)
+    small_template, st = _scaled(flat_template)
+
+    candidates = []
+    if image.size == template.size:
+        candidates.append(np.diag([si / st, si / st, 1.0]))
+    found = _feature_homography(small_image, small_template)
+    if found is not None:
+        candidates.append(found)
+    if not candidates:
+        return Alignment(None, None, 0.0, "找不到足夠的對應特徵點，無法對齊空白票樣。")
+
+    w, h = template.size
+    corners = np.float32([(0, 0), (w, 0), (w, h), (0, h)]).reshape(-1, 1, 2)
+    best = Alignment(None, None, 0.0, "")
+    for start in candidates:
+        small = _refine_ecc(small_image, small_template, start)
+        matrix = np.diag([1 / si, 1 / si, 1.0]) @ small @ np.diag([st, st, 1.0])
+        matrix /= matrix[2, 2]
+        moved = cv2.perspectiveTransform(corners, matrix).reshape(-1, 2) - corners.reshape(-1, 2)
+        if image.size == template.size and np.abs(moved).max() < 0.5:
+            # Already registered: keep original pixels (no resampling blur).
+            aligned, matrix = rgb, np.eye(3)
+        else:
+            aligned = cv2.warpPerspective(rgb, matrix, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                          borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255))
+        score = edge_agreement(flat_template, flatten_paper(aligned))
+        if score > best.score:
+            best = Alignment(Image.fromarray(aligned), matrix, score, "")
+        if score >= 0.97:
+            break
+    if best.matrix is None or best.score < min_score:
+        return Alignment(None, best.matrix, best.score,
+                         f"對齊後框線只吻合 {best.score:.0%}（需 {min_score:.0%}），可能不是同版選票或影像變形過大。")
+    # Warp source coverage with the same interpolation as the scan to find border fill.
+    coverage = cv2.warpPerspective(np.full(flat_image.shape, 255, np.uint8), best.matrix, (w, h),
+                                   flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=0)
+    missing = coverage < 255
+    if zones is not None:
+        missing &= zones != 0
+    if missing.any():
+        return Alignment(None, best.matrix, best.score, "掃描範圍未涵蓋完整判讀區域，請人工複核。", incomplete=True)
+    return Alignment(best.image, best.matrix, best.score, f"已對齊空白票樣，印刷框線吻合 {best.score:.0%}。")
