@@ -21,14 +21,14 @@ def example(case):
     with Image.open(SAMPLE) as src:
         pixels = np.array(src.convert("RGB"))
     stamps = {
-        CASES[0]: [(525, 299, False)],
-        CASES[1]: [(500, 294, False), (590, 494, False)],
-        CASES[2]: [(225, 299, False), (825, 299, False)],
-        CASES[3]: [(376, 298, False)],
-        CASES[4]: [(225, 299, True), (825, 299, False)],
+        CASES[0]: [(670, 152, False)],
+        CASES[1]: [(670, 152, False), (730, 625, False)],
+        CASES[2]: [(542, 152, False), (857, 152, False)],
+        CASES[3]: [(621, 152, False)],
+        CASES[4]: [(542, 152, True), (857, 152, False)],
         CASES[5]: [],
         CASES[6]: [],
-        CASES[7]: [(525, 299, False)],
+        CASES[7]: [(670, 152, False)],
     }
     for x, y, mirror in stamps[case]:
         ink = (225, 135, 135) if mirror else (183, 28, 42)
@@ -39,7 +39,7 @@ def example(case):
     page = Image.fromarray(pixels)
     if case in CASES[6:]:
         with Image.open(FIXTURES / "sample-private-seal.png") as seal:
-            page.paste("#ad2534", (565, 253), seal)
+            page.paste("#ad2534", (710, 107), seal)
     return page
 
 

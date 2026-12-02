@@ -24,7 +24,7 @@ def main():
     if args.template.resolve().parent != args.layout.resolve().parent:
         parser.error("設定檔須和空白票樣放在同一資料夾。")
     with Image.open(args.template) as source:
-        boxes = suggest_columns(source.convert("RGB"))
+        boxes = suggest_columns(source.convert("RGB"), expected_count=len(args.names))
     if len(boxes) != len(args.names):
         parser.error(f"在票樣上找到 {len(boxes)} 欄，與名單的 {len(args.names)} 人不符。請手動繪製遮罩。")
     try:

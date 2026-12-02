@@ -13,7 +13,7 @@ class BallotTests(unittest.TestCase):
     def setUpClass(cls):
         with Image.open(SAMPLE) as ref:
             cls.blank = ref.convert("RGB")
-        cls.fields = [Field(name, box) for name, box in zip(NAMES, suggest_columns(cls.blank))]
+        cls.fields = [Field(name, box) for name, box in zip(NAMES, suggest_columns(cls.blank, expected_count=len(NAMES)))]
 
     def test_examples(self):
         expected = [
@@ -28,7 +28,7 @@ class BallotTests(unittest.TestCase):
                 image = example(case)
                 reading = read_vote(find_marks(image, self.blank), self.fields, compared_blank=True)
                 self.assertEqual((reading.status, reading.names), result)
-        r = read_vote(find_marks(example(CASES[3])), self.fields)
+        r = read_vote(find_marks(example(CASES[3]), self.blank), self.fields)
         self.assertEqual(r.assignments, ((NAMES[0], NAMES[1]),))
 
     def test_hand_drawn_mark_rotated_and_scaled(self):
@@ -58,14 +58,16 @@ class BallotTests(unittest.TestCase):
         stamp = example("只有姓名私章")
         for angle in (0, 19, 51, 88):
             with self.subTest(angle=angle):
-                stamp_only = stamp.crop((525, 210, 660, 370))
+                stamp_only = stamp.crop((702, 99, 768, 205))
                 rotated = stamp_only.rotate(angle, Image.Resampling.BICUBIC, expand=True, fillcolor="white")
                 self.assertEqual([m.kind for m in find_marks(rotated)], ["疑似方框私章"])
         with Image.open(FIXTURES / "round-seal-form.png") as sheet:
             self.assertEqual([m.kind for m in find_marks(sheet)], ["疑似圓框私章"])
         both = example("圈選章加蓋私章")
-        self.assertEqual({m.kind for m in find_marks(both)}, {"圈選章", "疑似方框私章"})
-        self.assertEqual(read_vote(find_marks(both), self.fields).status, "需複核")
+        # With no blank, inspect the voting row alone (the portraits also contain red).
+        voting_row = both.crop((0, 0, both.width, 205))
+        self.assertEqual({m.kind for m in find_marks(voting_row)}, {"圈選章", "疑似方框私章"})
+        self.assertEqual(read_vote(find_marks(voting_row), self.fields).status, "需複核")
         # The same shape printed on a verified blank is not added private ink.
         marks = find_marks(both, stamp)
         self.assertEqual([m.kind for m in marks], ["圈選章"])
@@ -78,7 +80,7 @@ class BallotTests(unittest.TestCase):
             page[(page != background).any(axis=2)] = color
             marks = find_marks(Image.fromarray(page), self.blank)
             self.assertEqual([m.kind for m in marks], ["疑似方框私章"])
-        incomplete = example("只有姓名私章").crop((566, 245, 645, 360))
+        incomplete = example("只有姓名私章").crop((711, 99, 768, 205))
         self.assertEqual(find_marks(incomplete)[0].kind, "影像邊緣")
 
     def test_shadow_is_not_added_ink_when_comparing_with_blank(self):
@@ -97,16 +99,32 @@ class BallotTests(unittest.TestCase):
         self.assertEqual(r.status, "需複核")
         self.assertIn("新增深色筆跡", r.reason)
 
+    def test_darker_red_ink_on_printed_portrait(self):
+        page = self.blank.copy()
+        ImageDraw.Draw(page).line((826, 393, 866, 393), fill="#931323", width=4)
+        marks = find_marks(page, self.blank)
+        self.assertEqual(len(marks), 1)
+        self.assertEqual(marks[0].box, (826, 392, 866, 395))
+
+    def test_faint_stroke_at_sharp_portrait_edge_requires_review(self):
+        page = example(CASES[0])
+        # A thin pink stroke follows the lower edge of the third candidate's red shirt.
+        stroke = (831, 403, 860, 403)
+        ImageDraw.Draw(page).line(stroke, fill="#f0b9bd")
+        marks = find_marks(page, self.blank)
+        self.assertIn(stroke, [mark.box for mark in marks])
+        self.assertEqual(read_vote(marks, self.fields, compared_blank=True).status, "需複核")
+
     def test_missing_faint_and_clipped(self):
         self.assertEqual(read_vote([], self.fields, matches_blank=True).status, "疑似無效")
         self.assertEqual(read_vote([], self.fields).status, "需複核")
-        clipped = example(CASES[0]).crop((500, 231, 700, 350))
+        clipped = example(CASES[0]).crop((650, 105, 760, 205))
         self.assertIn("影像邊緣", {m.kind for m in find_marks(clipped)})
         sheet = example(CASES[2])
-        faint = sheet.crop((175, 244, 275, 354))
+        faint = sheet.crop((492, 103, 592, 203))
         pale = Image.blend(faint, Image.new("RGB", faint.size, "white"), .68)
-        sheet.paste(pale, (175, 244))
-        self.assertEqual(read_vote(find_marks(sheet), self.fields).status, "需複核")
+        sheet.paste(pale, (492, 103))
+        self.assertEqual(read_vote(find_marks(sheet, self.blank), self.fields).status, "需複核")
 
     def test_blank_registration(self):
         self.assertTrue(printed_lines_match(example(CASES[2]), self.blank))

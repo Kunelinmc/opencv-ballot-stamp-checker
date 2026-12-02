@@ -8,7 +8,7 @@ from collections import Counter
 import json
 from pathlib import Path
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageOps
 
 from detect import Field, align_to_template, find_marks, load_layout, printed_lines_match, read_vote, suggest_columns
 
@@ -25,10 +25,12 @@ def evaluate(case, columns, layout, auto_columns):
     reference = layout.template
     zones = None
     if auto_columns:
-        boxes = suggest_columns(image)
+        boxes = suggest_columns(image, expected_count=len(columns))
         if len(boxes) != len(columns):
             return [f"預期 {len(columns)} 欄，偵測到 {len(boxes)} 欄"], expected, Counter(), None
         fields = [Field(name, box) for name, box in zip(columns, boxes)]
+        if reference.size != image.size:
+            reference = ImageOps.contain(reference, image.size)
         if not printed_lines_match(image, reference):
             reference = None
     else:

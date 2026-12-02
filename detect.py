@@ -175,10 +175,19 @@ def find_marks(image, blank=None):
             raise ValueError("空白票樣與選票的像素尺寸須相同。")
         ref = np.asarray(blank.convert("RGB"))
         ref_mask, _ = red_ink(ref)
-        # Suppress matching preprinted reds only. A new, darker impression on
-        # top of a colored background must still be available for inspection.
-        similar = np.max(cv2.absdiff(rgb, ref), axis=2) <= 22
-        ink[(ref_mask != 0) & similar] = 0
+        original_error = cv2.absdiff(rgb, ref).max(axis=2)
+        similar = original_error <= 22
+        if ref_mask.any():
+            ink[(ref_mask != 0) & similar] = 0
+            near_print = cv2.dilate(ref_mask, np.ones((5, 5), np.uint8)) != 0
+            softened = cv2.GaussianBlur(ref, (5, 5), 1.25)
+            softened_error = cv2.absdiff(rgb, softened).max(axis=2)
+            # Blur also lightens the dark side of a printed edge. Require that
+            # nearby evidence before discarding a pink stroke as colour bleed.
+            lighter = cv2.subtract(rgb, ref).max(axis=2) > 4
+            blur_evidence = lighter & (softened_error < original_error)
+            near_blur = cv2.dilate(blur_evidence.astype(np.uint8), np.ones((9, 9), np.uint8)) != 0
+            ink[near_print & near_blur & (similar | (softened_error <= 22))] = 0
         # Newly added dark or blue strokes can be separated from printed text
         # only when the user supplies a registered blank of this exact form.
         gray = normalize_lighting(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)).astype(np.int16)
@@ -306,7 +315,7 @@ def read_vote(marks, fields, *, matches_blank=False, compared_blank=False, zones
     return Reading(state, reason, names, tuple(assignments), tuple(attributed))
 
 
-def suggest_columns(image):
+def suggest_columns(image, *, expected_count=None):
     """Find side-by-side rectangular ballot cells; users confirm the names and bounds."""
     height, width = image.height, image.width
     scale = min(1, 1500 / max(height, width))
@@ -341,6 +350,17 @@ def suggest_columns(image):
         if not strip.size or np.count_nonzero(np.mean(strip > 0, axis=1) >= 0.72) < 2:
             continue
         result.append(tuple(round(z / scale) for z in (x0, y, x1, b)))
+    # A stub and row legend can share the candidates' outer frame height.
+    # Use a known roster size only if there is a unique run of equal-width cells.
+    if expected_count is not None and 1 < expected_count < len(result):
+        runs = []
+        for start in range(len(result) - expected_count + 1):
+            cells = result[start:start+expected_count]
+            widths = [right-left for left, _, right, _ in cells]
+            if max(widths) - min(widths) <= max(3, min(widths) * .05):
+                runs.append(cells)
+        if len(runs) == 1:
+            return runs[0]
     return result
 
 

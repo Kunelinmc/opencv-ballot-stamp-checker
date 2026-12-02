@@ -20,10 +20,10 @@ class ZoneMaskTests(unittest.TestCase):
         self.assertEqual(self.layout.names, NAMES)
         self.assertEqual(self.layout.size, self.layout.template.size)
         self.assertEqual([f.box for f in self.fields],
-                         [(78, 225, 372, 579), (378, 225, 672, 579), (678, 225, 972, 579)])
-        # Dividing lines and margins belong to no candidate.
-        self.assertEqual(self.layout.labels[300, 375], 0)
-        self.assertEqual(self.layout.labels[100, 500], 0)
+                         [(477, 100, 608, 686), (634, 100, 765, 686), (792, 100, 923, 686)])
+        # The stub, legend, gutters and footer belong to no candidate.
+        for x, y in ((200, 150), (415, 150), (621, 150), (779, 150), (850, 710)):
+            self.assertEqual(self.layout.labels[y, x], 0)
 
     def test_mask_output_preserves_template_with_same_stem(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -86,7 +86,7 @@ class ZoneMaskTests(unittest.TestCase):
                 self.assertEqual((reading.status, reading.names), result)
 
     def test_shares_on_dividing_line(self):
-        marks = find_marks(example(CASES[3]))  # stamp centred on the 1|2 line
+        marks = find_marks(example(CASES[3]), self.layout.template)
         shares = zone_shares(marks[0], self.layout.labels, 3)
         self.assertGreater(shares[1], 0.3)
         self.assertGreater(shares[2], 0.3)
@@ -95,13 +95,13 @@ class ZoneMaskTests(unittest.TestCase):
         self.assertEqual(reading.status, "需複核")
 
     def test_mark_outside_every_zone(self):
-        mark = Mark((480, 160, 540, 200), "圈選章", 80.0)  # above the table
+        mark = Mark((380, 120, 440, 180), "圈選章", 80.0)  # in the legend
         reading = read_vote([mark], self.fields, zones=self.layout.labels)
         self.assertEqual((reading.assignments, reading.status), (((),), "需複核"))
 
     def test_zone_mask_size_mismatch(self):
         with self.assertRaises(ValueError):
-            read_vote([Mark((1040, 680, 1100, 720), "圈選章", 80.0)], self.fields, zones=self.layout.labels)
+            read_vote([Mark((1200, 730, 1250, 770), "圈選章", 80.0)], self.fields, zones=self.layout.labels)
 
 
 if __name__ == "__main__":

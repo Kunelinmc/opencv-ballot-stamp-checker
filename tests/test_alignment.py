@@ -21,11 +21,12 @@ class AlignmentTests(unittest.TestCase):
 
     def test_cropped_candidate_area_is_rejected(self):
         page = example(CASES[0])
-        # Move a second stamp entirely inside the 150 px strip lost in the scan.
-        page.paste(page.crop((489, 263, 561, 335)), (77, 263))
-        self.assertEqual(len(find_marks(page)), 2)
-        cropped = page.crop((150, 0, *page.size))
-        self.assertEqual(len(find_marks(cropped)), 1)
+        # Put a second stamp in candidate 1's cell, then crop it out of the scan.
+        page.paste(page.crop((634, 116, 706, 188)), (500, 116))
+        self.assertEqual(len(find_marks(page, self.layout.template)), 2)
+        crop = (610, 0, *page.size)
+        cropped = page.crop(crop)
+        self.assertEqual(len(find_marks(cropped, self.layout.template.crop(crop))), 1)
         result = align_to_template(cropped, self.layout.template)
         self.assertFalse(result.ok)
 
@@ -43,7 +44,7 @@ class AlignmentTests(unittest.TestCase):
                 self.assertTrue(result.ok, result.message)
                 error = cv2.perspectiveTransform(corners, result.matrix) - cv2.perspectiveTransform(corners, truth)
                 self.assertLess(np.abs(error).max(), 1.0)
-                reading = read_vote(find_marks(result.image), self.layout.fields(), zones=self.layout.labels)
+                reading = read_vote(find_marks(result.image, self.layout.template), self.layout.fields(), zones=self.layout.labels)
                 self.assertEqual((reading.status, reading.names), ("疑似無效", (NAMES[0], NAMES[2])))
 
     def test_unrelated_form_is_rejected(self):

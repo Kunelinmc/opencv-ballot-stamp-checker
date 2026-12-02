@@ -111,7 +111,7 @@ class BallotPanelTests(unittest.TestCase):
     def test_zone_outline_shows_holes_and_disconnected_regions(self):
         panel = self.window
         labels = panel.layout.labels.copy()
-        labels[250:350, 180:280] = 0
+        labels[110:195, 500:585] = 0
         labels[100:115, 100:115] = 1
         panel.layout = replace(panel.layout, labels=labels)
         panel.load(SAMPLES / "01.png")
@@ -123,7 +123,7 @@ class BallotPanelTests(unittest.TestCase):
         outlines = [panel.canvas.coords(item) for item in panel.canvas.find_all()
                     if panel.canvas.type(item) in ("line", "polygon")]
         bounds = [(min(p[::2]), min(p[1::2]), max(p[::2]), max(p[1::2])) for p in outlines]
-        for expected in ((180, 250, 280, 350), (100, 100, 115, 115)):
+        for expected in ((500, 110, 585, 195), (100, 100, 115, 115)):
             self.assertTrue(any(np.allclose(box, expected, atol=2) for box in bounds), bounds)
 
     def test_annotations_follow_the_original_photo(self):
@@ -144,7 +144,7 @@ class BallotPanelTests(unittest.TestCase):
         np.testing.assert_allclose(actual, expected, atol=1)
         zone = next(item for item in panel.canvas.find_all() if panel.canvas.type(item) == "line")
         actual = np.array(panel.canvas.coords(zone)).reshape(-1, 2)
-        corners = np.float64([[(78, 225), (78, 579), (372, 579), (372, 225)]])
+        corners = np.float64([[(477, 100), (477, 686), (608, 686), (608, 100)]])
         expected = cv2.perspectiveTransform(corners, matrix)[0] * 0.7 + (-20, 15)
         for point in expected:
             self.assertLess(np.linalg.norm(actual - point, axis=1).min(), 2)
@@ -162,7 +162,7 @@ class BallotPanelTests(unittest.TestCase):
 
     def test_swapped_candidate_names_require_matching_layout_and_confirmation(self):
         page = example(CASES[0])
-        first, second = (80, 380, 370, 575), (380, 380, 670, 575)
+        first, second = (480, 420, 607, 569), (637, 420, 764, 569)
         first_name, second_name = page.crop(first), page.crop(second)
         page.paste(first_name, second)
         page.paste(second_name, first)
@@ -202,7 +202,7 @@ class BallotPanelTests(unittest.TestCase):
 
     def test_missing_candidate_area_requires_rescan_but_trimmed_margin_can_be_confirmed(self):
         page = example(CASES[0])
-        self.window.install_image(Path("cropped.png"), page.crop((150, 0, *page.size)))
+        self.window.install_image(Path("cropped.png"), page.crop((550, 0, *page.size)))
         self.assertEqual(self.window.state.get(), "需複核")
         self.window.confirm_button.invoke()
         self.assertEqual(self.window.state.get(), "需複核")
