@@ -1,20 +1,35 @@
-# 選票圈選與印章位置辨識
+# 選票圈選辨識
 
-這個 Windows 桌面原型用 OpenCV 在彩色影像中找出印跡。選票模式會比對台灣公職單選票的圈選章圖樣，標示候選人欄位、疑似私章及需要複核的印跡。一般表單模式可檢查紅色章印是否超出指定矩形。
+這個桌面工具用 OpenCV 在彩色選票影像中找出印跡，比對台灣公職單選票的圈選章圖樣，並標示候選人欄位、疑似私章及需要複核的印跡。
 
 ## 在本機執行
 
-本機測試環境為 Windows、Python 3.12、OpenCV 4.9.0、NumPy 1.26.0 及 Pillow 10.0.1。視窗使用 Python 的 Tkinter，姓名私章範例使用 Windows 微軟正黑體。
+需要 Python 3.10 以上及可開啟 Tkinter 視窗的圖形桌面。介面沿用系統預設字體，私章範例隨程式附上。目前僅在本機 Windows 實測，使用 Python 3.12、OpenCV 4.9.0、NumPy 1.26.0 及 Pillow 10.0.1。
 
-在專案根目錄執行下列 PowerShell 指令。
+在專案根目錄建立並啟用虛擬環境。
+
+**Windows（PowerShell）**
 
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe ballot_window.py
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
 ```
 
-一般表單模式的入口是 `stamp_checker.py`。若已把相依套件安裝在 Windows Python Launcher 預設的 Python 3，也可以直接雙擊 `選票圈選辨識.cmd` 或 `開始檢查.cmd`。
+**macOS／Linux（sh、bash 或 zsh）**
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+```
+
+啟用環境後，各平台使用相同指令安裝並啟動。
+
+```sh
+python -m pip install .
+python app.py
+```
+
+在視窗按「開啟影像」或 Ctrl+O 載入選票，macOS 也可使用 Command+O。Windows 完成安裝後也可雙擊 `start.cmd`，它會優先使用專案的 `.venv`。
 
 ## 判讀選票
 
@@ -25,10 +40,47 @@ py -3.12 -m venv .venv
 
 「官方圈選章圖樣相符」只描述影像外觀。實體工具來源與正式票效仍須由選務人員核實。規則依據可參閱[中選會認定圖例](https://info.cec.gov.tw/vote2026/static/file/fb2c5ff658f6446b84b6b9479dd69da3.pdf)及[《公職人員選舉罷免法》第 64 條](https://law.moj.gov.tw/LawClass/LawSingle.aspx?flno=64&pcode=D0020010)。
 
+## 預先定義候選人分區
+
+同一場選舉的票面版型固定，所以可以先在空白票樣上定義每位候選人的區域，不必每張選票重新找欄。
+
+- [空白票樣](assets/ballot-blank.png)提供對齊基準。
+- [分區遮罩](assets/ballot-zones.png)與空白票樣同尺寸。紅、藍、綠各代表一位候選人，黑色是欄外與分隔線。
+- [版型設定](assets/ballot-layout.json)記錄空白票樣、遮罩檔名，以及各顏色對應的候選人。
+
+視窗啟動時會自動載入 `assets/ballot-layout.json`，也可以按「載入分區遮罩…」換成其他版型。開啟選票後，系統依序：
+
+1. **對齊與範圍檢查**。去除紅色印跡與陰影後，以 ORB 特徵點估計透視變換，再用 ECC 微調。印刷框線吻合率低於 85% 時，改用自動找欄並提示人工核對。對齊後若有候選人分區超出掃描範圍，畫面顯示「需複核」，請重新掃描完整選票。
+2. **核對名單**。每次開啟外部選票後，請將預填的名單逐欄與票面號次及姓名核對。如有差異，可按「填名單」更正，再按「確認欄位並判讀」。
+3. **逐像素歸屬**。統計每枚印跡的印泥像素落在各分區的比例。單一候選人區佔 60% 以上，且其他候選人區各自低於 2% 時，才歸屬該候選人。其餘情況交由人工複核。
+
+對齊後，「比對空白票樣」會直接使用版型中的空白票樣。
+
+用新的空白票樣建立版型時，可先產生遮罩初稿，再依需要用影像編輯軟體修改。修改時須關閉反鋸齒或柔邊筆刷，並存成 PNG；遮罩出現指定顏色以外的像素時，程式會拒絕載入。
+
+```sh
+python make_zone_mask.py assets/ballot-blank.png assets/ballot-layout.json "1 林甲辰" "2 陳乙安" "3 吳丙禾"
+```
+
+## 用 12 張票樣測試辨識準確率
+
+[測試影像](assets/ballot_variants)沿用三欄虛構選票，包含清晰單印、章面旋轉、淡印、低解析度 JPEG、掃描陰影與雜訊、同欄雙印、不同欄複選、跨欄、圈印加藍色私章、完全空白，以及兩張斜拍影像（其中一張的圈印緊貼分隔線）。可在視窗按「開啟影像」逐張檢查。第 09、10 張需再按「比對空白票樣」。
+
+在專案根目錄執行批次評測，即可列出每張的差異、整張完全符合率，以及印跡與「須人工處理的票」的精確率和召回率。加上 `--auto-columns` 會改用舊的逐張自動找欄流程，方便比較。
+
+```sh
+python evaluate_variants.py
+python evaluate_variants.py --auto-columns
+```
+
+[預期結果](assets/ballot_variants/expected.json)記錄每張的判讀狀態、可歸屬的候選人，以及每枚印跡的章型和涉及欄位。欄數、印跡數量與章型、涉及欄位、候選人歸屬及判讀狀態全數符合，才計為一張正確。有任一張失配時，程式結束碼為 `1`。
+
+> 這些測試影像都是程式合成的，圈印圖形與章型模板的幾何相同。評測結果只能驗證流程沒有寫錯，無法代表真實選票的準確率；要評估真實表現，請加入實際蓋印後掃描的樣本。
+
 ## 修改與測試
 
-選票印跡偵測、章型比對與票別判讀集中在 `ballot.py`。選票操作介面與模擬情境在 `ballot_window.py`，一般表單檢查與共用影像操作在 `stamp_checker.py`。
+主視窗與影像操作在 `app.py`。選票印跡偵測、章型比對、分區遮罩、影像對齊與票別判讀在 `ballot.py`。
 
-```powershell
-.\.venv\Scripts\python.exe -m unittest discover -v
+```sh
+python -m unittest discover -v
 ```
