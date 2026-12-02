@@ -10,6 +10,7 @@ from PIL import Image, ImageChops, ImageOps, ImageTk
 
 from detect import (PRIVATE_SEALS, Field, align_to_template, find_marks, load_layout,
                     printed_lines_match, read_vote, suggest_columns)
+from webcam import WebcamDialog
 
 
 TEXT, MUTED, PAPER = "#172b32", "#52656b", "#ffffff"
@@ -57,6 +58,7 @@ class BallotPanel(tk.Frame):
         self.layout = self.sample_layout
         self.document_name = tk.StringVar(self)
         self.source_image = self.image = self.photo = None
+        self.webcam = None
         self.show_annotations = tk.BooleanVar(self, value=False)
         self.pan = None
         self.result = None
@@ -69,6 +71,8 @@ class BallotPanel(tk.Frame):
         header = tk.Frame(self, bg=PAPER, padx=20, pady=12)
         header.pack(fill="x")
         self.button(header, "開啟影像…", self.open_file, primary=True).pack(side="right")
+        self.webcam_button = self.button(header, "Webcam 拍攝…", self.open_webcam)
+        self.webcam_button.pack(side="right", padx=(8, 0))
         sample_button = self.button(header, "載入範例", self.load_sample)
         sample_button.configure(state="normal" if self.sample_cases else "disabled")
         sample_button.pack(side="right", padx=8)
@@ -128,6 +132,12 @@ class BallotPanel(tk.Frame):
             filetypes=[("選票影像", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp"), ("所有檔案", "*.*")])
         if path:
             self.load(Path(path))
+
+    def open_webcam(self):
+        if self.webcam is not None and self.webcam.winfo_exists():
+            self.webcam.lift()
+            return
+        self.webcam = WebcamDialog(self, lambda image: self.install_image("Webcam 拍攝", image))
 
     def load(self, path, *, sample=False):
         try:
@@ -281,7 +291,7 @@ class BallotPanel(tk.Frame):
         self.align_label.configure(fg="#a33629" if warn else MUTED)
         self.apply_reference(self.active_layout.template if self.active_layout is not None else None)
         self.blank_button.configure(state="disabled" if self.using_blank else "normal")
-        self.document_name.set(path.name)
+        self.document_name.set(Path(path).name)
         self.fit(redraw=False)
         self.assess()
 

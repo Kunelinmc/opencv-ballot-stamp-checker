@@ -16,6 +16,7 @@ dependencies = [
 only-include = [
     "detect.py",
     "app.py",
+    "webcam.py",
     "make_layout.py",
     "evaluate_samples.py",
     "assets/ballot-blank.png",
