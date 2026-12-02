@@ -1,7 +1,7 @@
 """逐張比對固定票樣與人工標註。從命令列執行即可重測。
 
-    python evaluate_variants.py                 # 對齊空白票樣後套用分區遮罩（預設）
-    python evaluate_variants.py --auto-columns  # 舊流程：每張自動找欄，供比較
+    python evaluate_samples.py                 # 對齊空白票樣後套用分區遮罩（預設）
+    python evaluate_samples.py --auto-columns  # 舊流程：每張自動找欄，供比較
 """
 import argparse
 from collections import Counter
@@ -10,10 +10,10 @@ from pathlib import Path
 
 from PIL import Image, ImageChops
 
-from ballot import Field, align_to_template, find_marks, load_layout, read_vote, suggest_columns
+from detect import Field, align_to_template, find_marks, load_layout, printed_lines_match, read_vote, suggest_columns
 
 
-DATA = Path(__file__).resolve().parent / "assets" / "ballot_variants"
+DATA = Path(__file__).resolve().parent / "assets" / "samples"
 ACCEPTED = "位置初判有效"
 
 
@@ -22,17 +22,17 @@ def evaluate(case, columns, layout, auto_columns):
     expected = Counter((m["kind"], tuple(m["columns"])) for m in case["marks"])
     with Image.open(DATA / case["file"]) as source:
         image = source.convert("RGB")
-    blank = layout.template
+    reference = layout.template
     zones = None
     if auto_columns:
-        if case["compare_blank"] and image.size != blank.size:
-            return ["尺寸與空白票樣不同，舊流程無法比對"], expected, Counter(), None
         boxes = suggest_columns(image)
         if len(boxes) != len(columns):
             return [f"預期 {len(columns)} 欄，偵測到 {len(boxes)} 欄"], expected, Counter(), None
         fields = [Field(name, box) for name, box in zip(columns, boxes)]
+        if not printed_lines_match(image, reference):
+            reference = None
     else:
-        aligned = align_to_template(image, blank, zones=layout.labels)
+        aligned = align_to_template(image, reference, zones=layout.labels)
         if not aligned.ok:
             return [aligned.message], expected, Counter(), None
         image = aligned.image
@@ -40,7 +40,6 @@ def evaluate(case, columns, layout, auto_columns):
         fields = [Field(name, f.box) for name, f in zip(columns, layout.fields())]
         zones = layout.labels
 
-    reference = blank if case["compare_blank"] else None
     marks = find_marks(image, reference)
     reading = read_vote(
         marks, fields, compared_blank=reference is not None, zones=zones,
@@ -67,7 +66,7 @@ def main():
     parser.add_argument("--auto-columns", action="store_true", help="改用舊的逐張自動找欄流程")
     args = parser.parse_args()
 
-    labels = json.loads((DATA / "expected.json").read_text(encoding="utf-8"))
+    labels = json.loads((DATA / "cases.json").read_text(encoding="utf-8"))
     layout = load_layout((DATA / labels["layout"]).resolve())
     if len(layout.names) != len(labels["columns"]):
         raise SystemExit("分區設定的候選人數與標註欄數不同。")

@@ -1,6 +1,6 @@
 """從空白票樣產生分區遮罩初稿與設定檔。
 
-    python make_zone_mask.py assets/ballot-blank.png assets/ballot-layout.json "1 林甲辰" "2 陳乙安" "3 吳丙禾"
+    python make_layout.py assets/ballot-blank.png assets/ballot-layout.json "1 林甲辰" "2 陳乙安" "3 吳丙禾"
 
 會自動找出直式候選人欄，依序塗成紅、藍、綠……其餘為黑色，並寫出
 設定檔（記錄空白票樣、遮罩檔名與「顏色 → 候選人」對照）。欄位形狀
@@ -11,7 +11,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from ballot import load_layout, save_layout, suggest_columns
+from detect import load_layout, save_layout, suggest_columns
 
 
 def main():

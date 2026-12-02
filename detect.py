@@ -1,6 +1,6 @@
 """Optical screening of single-choice ballots with a red, circular voting mark."""
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from itertools import combinations
 import json
 from math import cos, radians, sin
@@ -181,8 +181,8 @@ def find_marks(image, blank=None):
         ink[(ref_mask != 0) & similar] = 0
         # Newly added dark or blue strokes can be separated from printed text
         # only when the user supplies a registered blank of this exact form.
-        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.int16)
-        ref_gray = cv2.cvtColor(ref, cv2.COLOR_RGB2GRAY)
+        gray = normalize_lighting(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)).astype(np.int16)
+        ref_gray = normalize_lighting(cv2.cvtColor(ref, cv2.COLOR_RGB2GRAY))
         ref_dark = cv2.erode(ref_gray, np.ones((3, 3), np.uint8)).astype(np.int16)
         new_dark = ((ref_dark - gray > 52) & (gray < 175) & (ink == 0) & ~similar).astype(np.uint8)
         for c in cv2.findContours(new_dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
@@ -357,7 +357,6 @@ ZONE_PALETTE = ((255, 0, 0), (0, 0, 255), (0, 255, 0), (255, 255, 0), (255, 0, 2
 @dataclass(frozen=True)
 class Layout:
     names: tuple[str, ...]
-    colors: tuple[tuple[int, int, int], ...]
     labels: np.ndarray = field(compare=False, repr=False)  # uint8, 0 = outside
     template: Image.Image | None = field(default=None, compare=False, repr=False)
 
@@ -373,13 +372,16 @@ class Layout:
             result.append(Field(name, (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))))
         return result
 
-    def tint(self, image, alpha=0.16):
-        """Image with each candidate zone lightly washed in its mask colour."""
-        rgb = np.asarray(image.convert("RGB")).astype(np.float32)
-        palette = np.array([(0, 0, 0), *self.colors], np.float32)
-        inside = self.labels > 0
-        rgb[inside] = rgb[inside] * (1 - alpha) + palette[self.labels[inside]] * alpha
-        return Image.fromarray(rgb.round().astype(np.uint8))
+    @cached_property
+    def outlines(self):
+        """All boundaries per candidate, including holes and separate regions."""
+        outlines = []
+        for label in range(1, len(self.names) + 1):
+            mask = (self.labels == label).astype(np.uint8)
+            contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+            outlines.append([(contour.reshape(-1, 2), parent == -1)
+                             for contour, (_, _, _, parent) in zip(contours, hierarchy[0])])
+        return outlines
 
 
 def parse_color(value):
@@ -426,7 +428,7 @@ def load_layout(path):
             template = source.convert("RGB")
         if template.size != (labels.shape[1], labels.shape[0]):
             raise ValueError("分區遮罩與空白票樣的像素尺寸須相同。")
-    return Layout(names, colors, labels, template)
+    return Layout(names, labels, template)
 
 
 def save_layout(path, names, boxes, template_name, inset=3):
@@ -477,16 +479,38 @@ class Alignment:
         return self.image is not None
 
 
-def flatten_paper(rgb):
-    """Grey image with red ink removed and uneven lighting (shadows) divided out."""
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+def normalize_lighting(gray):
+    """Divide out slow changes in paper brightness before comparing ink."""
     k = max(15, round(max(gray.shape) / 70)) | 1
     disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
     background = cv2.GaussianBlur(cv2.morphologyEx(gray, cv2.MORPH_CLOSE, disk), (0, 0), k / 2)
-    ink = cv2.dilate(red_ink(rgb)[0], np.ones((3, 3), np.uint8)) != 0
-    gray = np.where(ink, background, gray)
     flat = gray.astype(np.float32) / np.maximum(background, 1).astype(np.float32) * 255
     return np.clip(flat, 0, 255).astype(np.uint8)
+
+
+def flatten_paper(rgb):
+    """Grey image with red ink removed and uneven lighting (shadows) divided out."""
+    flat = normalize_lighting(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
+    ink = cv2.dilate(red_ink(rgb)[0], np.ones((3, 3), np.uint8)) != 0
+    flat[ink] = 255
+    return flat
+
+
+def printed_lines_match(page, ref):
+    """Verify that the fixed dark printing overlaps in both directions."""
+    if page.size != ref.size:
+        return False
+    edges = []
+    for image in (page, ref):
+        rgb = np.asarray(image.convert("RGB"))
+        dark = (rgb.max(2) < 125).astype(np.uint8) * 255
+        edges.append(cv2.Canny(dark, 40, 100))
+    kernel = np.ones((3, 3), np.uint8)
+    for a, b in (edges, edges[::-1]):
+        count = cv2.countNonZero(a)
+        if count < 40 or cv2.countNonZero(a & cv2.dilate(b, kernel)) < count * .90:
+            return False
+    return True
 
 
 def printed_edges(flat):

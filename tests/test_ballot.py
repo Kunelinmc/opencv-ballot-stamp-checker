@@ -1,12 +1,11 @@
 import unittest
-from pathlib import Path
 
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
-from ballot import Field, classify_shape, find_marks, read_vote, suggest_columns
-from app import CASES, NAMES, SAMPLE, example, printed_lines_match
+from detect import Field, classify_shape, find_marks, printed_lines_match, read_vote, suggest_columns
+from tests.helpers import CASES, FIXTURES, NAMES, SAMPLE, SAMPLES, example
 
 
 class BallotTests(unittest.TestCase):
@@ -62,7 +61,7 @@ class BallotTests(unittest.TestCase):
                 stamp_only = stamp.crop((525, 210, 660, 370))
                 rotated = stamp_only.rotate(angle, Image.Resampling.BICUBIC, expand=True, fillcolor="white")
                 self.assertEqual([m.kind for m in find_marks(rotated)], ["疑似方框私章"])
-        with Image.open(Path(__file__).parent / "assets" / "round-seal-form.png") as sheet:
+        with Image.open(FIXTURES / "round-seal-form.png") as sheet:
             self.assertEqual([m.kind for m in find_marks(sheet)], ["疑似圓框私章"])
         both = example("圈選章加蓋私章")
         self.assertEqual({m.kind for m in find_marks(both)}, {"圈選章", "疑似方框私章"})
@@ -81,6 +80,10 @@ class BallotTests(unittest.TestCase):
             self.assertEqual([m.kind for m in marks], ["疑似方框私章"])
         incomplete = example("只有姓名私章").crop((566, 245, 645, 360))
         self.assertEqual(find_marks(incomplete)[0].kind, "影像邊緣")
+
+    def test_shadow_is_not_added_ink_when_comparing_with_blank(self):
+        with Image.open(SAMPLES / "05.png") as scan:
+            self.assertEqual([m.kind for m in find_marks(scan, self.blank)], ["圈選章"])
 
     def test_printed_red_and_new_black_ink(self):
         ref = self.blank.copy()
