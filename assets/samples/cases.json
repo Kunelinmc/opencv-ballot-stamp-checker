@@ -26,5 +26,27 @@
      "marks": [{"kind": "圈選章", "columns": ["3"]}]},
     {"file": "12.jpg", "scenario": "斜拍且圈印緊貼分隔線", "status": "位置初判有效", "candidates": ["3"],
      "marks": [{"kind": "圈選章", "columns": ["3"]}]}
+  ],
+  "webcam_cases": [
+    {"file": "webcam/13.jpg", "source": "01.png", "scenario": "暗室高增益與側光", "status": "位置初判有效", "candidates": ["1"],
+     "marks": [{"kind": "圈選章", "columns": ["1"]}]},
+    {"file": "webcam/14.jpg", "source": "02.png", "scenario": "暖燈色偏與斜向投影", "status": "位置初判有效", "candidates": ["2"],
+     "marks": [{"kind": "圈選章", "columns": ["2"]}]},
+    {"file": "webcam/15.jpg", "source": "03.png", "scenario": "窗邊局部過曝與淡印", "status": "位置初判有效", "candidates": ["3"], "retake_reason": "局部過曝",
+     "marks": [{"kind": "圈選章", "columns": ["3"]}]},
+    {"file": "webcam/16.jpg", "source": "06.png", "scenario": "LED 橫紋下的同欄雙印", "status": "位置初判有效", "candidates": ["2"],
+     "marks": [{"kind": "圈選章", "columns": ["2"]}, {"kind": "圈選章", "columns": ["2"]}]},
+    {"file": "webcam/17.jpg", "source": "07.png", "scenario": "側影與手震下的兩欄圈印", "status": "疑似無效", "candidates": ["1", "3"],
+     "marks": [{"kind": "圈選章", "columns": ["1"]}, {"kind": "圈選章", "columns": ["3"]}]},
+    {"file": "webcam/18.jpg", "source": "08.png", "scenario": "冷暖混光下的跨欄圈印", "status": "需複核", "candidates": [],
+     "marks": [{"kind": "圈選章", "columns": ["2", "3"]}]},
+    {"file": "webcam/19.jpg", "source": "09.png", "scenario": "冷光背照下的紅圈印與藍私章", "status": "疑似無效", "candidates": ["2"],
+     "marks": [{"kind": "圈選章", "columns": ["2"]}, {"kind": "疑似方框私章", "columns": ["2"]}]},
+    {"file": "webcam/20.jpg", "source": "10.png", "scenario": "暗角與彩噪下的空白票", "status": "疑似無效", "candidates": [],
+     "marks": []},
+    {"file": "webcam/21.jpg", "source": "01.png", "scenario": "大角度斜拍與局部失焦", "status": "位置初判有效", "candidates": ["1"],
+     "marks": [{"kind": "圈選章", "columns": ["1"]}]},
+    {"file": "webcam/22.jpg", "source": "04.jpg", "scenario": "低解析串流與重壓縮", "status": "位置初判有效", "candidates": ["2"],
+     "marks": [{"kind": "圈選章", "columns": ["2"]}]}
   ]
 }

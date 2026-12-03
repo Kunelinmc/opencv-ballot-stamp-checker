@@ -62,13 +62,13 @@ class BallotPanelTests(unittest.TestCase):
         self.addCleanup(root.update_idletasks)
         self.window = BallotPanel(root)
 
-    def test_sample_picker_recognizes_each_bundled_image(self):
+    def test_sample_picker_recognizes_each_baseline_image(self):
         manifest = json.loads((SAMPLES / "cases.json").read_text(encoding="utf-8"))
         cases = manifest["cases"]
         names = dict(zip(manifest["columns"], NAMES))
         self.assertEqual(self.window.document_name.get(), cases[0]["file"])
         picker = self.window.sample_picker
-        self.assertEqual(len(picker["values"]), len(cases))
+        self.assertEqual(len(picker["values"]), len(cases) + len(manifest["webcam_cases"]))
         for index, case in enumerate(cases):
             with self.subTest(file=case["file"]):
                 picker.current(index)
@@ -93,6 +93,32 @@ class BallotPanelTests(unittest.TestCase):
                     displayed = ImageTk.getimage(self.window.photo).crop((16, 16, w + 16, h + 16))
                     self.assertTrue(np.array_equal(displayed.convert("RGB"), source.convert("RGB")),
                                     "原圖以 1:1 顯示時，畫布像素應與票樣完全相同")
+
+    def test_sample_picker_opens_webcam_stress_images(self):
+        manifest = json.loads((SAMPLES / "cases.json").read_text(encoding="utf-8"))
+        picker = self.window.sample_picker
+        names = dict(zip(manifest["columns"], NAMES))
+        for index, case in enumerate(manifest["webcam_cases"], start=len(manifest["cases"])):
+            with self.subTest(file=case["file"]):
+                self.assertIn(case["scenario"], picker["values"][index])
+                picker.current(index)
+                picker.event_generate("<<ComboboxSelected>>")
+                self.assertEqual(self.window.document_name.get(), Path(case["file"]).name)
+                with Image.open(SAMPLES / case["file"]) as source:
+                    self.assertTrue(np.array_equal(self.window.source_image, source.convert("RGB")))
+                if "retake_reason" in case:
+                    self.assertEqual(self.window.retake.code, case["retake_reason"])
+                    self.assertEqual(self.window.result.names, ())
+                    self.assertEqual(self.window.marks, [])
+                else:
+                    self.assertIsNone(self.window.retake)
+                    expected_status = case["status"] if case["marks"] else "需複核"
+                    self.assertEqual(self.window.state.get(), expected_status)
+                    self.assertEqual(self.window.result.names, tuple(names[n] for n in case["candidates"]))
+                    self.assertCountEqual(
+                        [(m.kind, hits) for m, hits in zip(self.window.marks, self.window.result.assignments)],
+                        [(m["kind"], tuple(names[c] for c in m["columns"])) for m in case["marks"]],
+                    )
 
     def test_open_file_and_sample_picker_agree_on_blue_seal_and_blank(self):
         panel = self.window

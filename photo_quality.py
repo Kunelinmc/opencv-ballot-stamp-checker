@@ -24,10 +24,10 @@ class Retake:
     message: str
 
 
-def _glare_between_rules(channel, paper, zones, side):
+def _glare_between_rules(brightness, white, paper, zones, side):
     # A small saturated spot can hide a whole impression between two intact
     # rules. Look for a stamp-sized white plateau surrounded by darker paper.
-    plateau = paper & (cv2.medianBlur(channel, 3) >= 251)
+    plateau = paper & (brightness >= .985 * white)
     radius = cv2.distanceTransform(plateau.astype(np.uint8), cv2.DIST_L2, 5)
     centres = (zones != 0) & (radius > .20 * side)
     if not centres.any():
@@ -40,7 +40,7 @@ def _glare_between_rules(channel, paper, zones, side):
         return outer - inner
 
     count = ring_sum(paper)
-    dim = ring_sum(paper & (channel < 228))
+    dim = ring_sum(paper & (brightness < .89 * white))
     centres &= (count > side**2) & (dim > .80 * count)
     if centres.any():
         point = np.unravel_index(np.where(centres, radius, 0).argmax(), zones.shape)
@@ -55,11 +55,15 @@ def capture_issue(alignment: Alignment, layout: Layout) -> Retake | None:
         return Retake("對齊失敗", "請確認版型相符，將鏡頭對正整張票後重拍。")
 
     rgb = np.asarray(alignment.image)
-    weakest_channel = rgb.min(axis=2)
-    if weakest_channel.max() < 240:
-        return None
     ref = np.asarray(layout.template)
     paper = ref.min(axis=2) > 235
+    zone_paper = paper & (layout.labels != 0)
+    if not zone_paper.any():
+        return None
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    brightness = cv2.medianBlur(gray, 3)
+    # Camera exposure and white balance can move a clipped plateau below 255.
+    white = np.percentile(brightness[zone_paper], 99.9)
     reference_gray = cv2.cvtColor(ref, cv2.COLOR_RGB2GRAY)
     # Inspect an area about a stamp wide, including printing next to the
     # candidate zone. Intact black rules distinguish bright stock from flare.
@@ -77,20 +81,26 @@ def capture_issue(alignment: Alignment, layout: Layout) -> Retake | None:
 
     paper_count = window_sum(paper)
     ink_count = window_sum(printed)
-    saturated = window_sum(paper & (weakest_channel >= 253)) >= .84 * paper_count
-    bright = window_sum(paper & (weakest_channel >= 240)) >= .84 * paper_count
+    saturated = window_sum(paper & (brightness >= .99 * white)) >= .84 * paper_count
+    bright = window_sum(paper & (brightness >= .94 * white)) >= .84 * paper_count
     supported = (layout.labels != 0) & (paper_count > .45 * side**2) & (ink_count > .01 * side**2)
     if not np.any(supported & bright):
-        return _glare_between_rules(weakest_channel, paper, layout.labels, side)
+        return _glare_between_rules(brightness, white, paper, layout.labels, side)
     # Allow one pixel of registration error at printed edges.
-    darkest = cv2.erode(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), np.ones((3, 3), np.uint8))
-    lift = window_sum((darkest.astype(np.float32) - reference_gray) * printed) / np.maximum(1, ink_count)
-    # Noise introduced after saturation can dither white pixels. In that
-    # case require much stronger evidence that dark printing was erased.
-    erased = bright & (lift >= 190)
-    evidence = np.where(supported & (saturated | erased), lift, 0)
-    point = np.unravel_index(np.argmax(evidence), evidence.shape)
-    if evidence[point] < 55:
-        return _glare_between_rules(weakest_channel, paper, layout.labels, side)
-    column = layout.labels[point]
+    darkest = cv2.erode(gray, np.ones((3, 3), np.uint8))
+    rule_level = window_sum(darkest * printed) / np.maximum(1, ink_count)
+    paper_level = window_sum(brightness * paper) / np.maximum(1, paper_count)
+    contrast = 1 - rule_level / np.maximum(1, paper_level)
+    # Uniform blur softens rules across the page. A flare reduces contrast
+    # locally compared with the other rules in this same photograph.
+    typical = np.median(contrast[supported])
+    loss = typical - contrast
+    # Sensor noise can dither the clipped plateau. Require stronger print loss there.
+    # Absolute contrast also catches a flare covering most of the comparison rules.
+    erased = bright & (contrast < np.maximum(.18, .30 * typical))
+    affected = supported & ((saturated & (loss >= .10)) | erased)
+    if not affected.any():
+        return _glare_between_rules(brightness, white, paper, layout.labels, side)
+    # A window can straddle columns. Report the column with the widest affected area.
+    column = np.bincount(layout.labels[affected]).argmax()
     return Retake("局部過曝", f"第 {column} 欄附近局部過曝，印刷線條對比不足。請避開反光後重拍。")

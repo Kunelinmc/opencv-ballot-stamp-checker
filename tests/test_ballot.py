@@ -134,6 +134,16 @@ class BallotTests(unittest.TestCase):
                 self.assertEqual([m.kind for m in marks], ["影像邊緣", "圈選章"])
                 self.assertEqual(read_vote(marks, self.fields, compared_blank=True).status, "需複核")
 
+    def test_faint_second_stamp_requires_review_after_dimming(self):
+        page = example(CASES[2])
+        box = (804, 110, 914, 194)
+        page.paste(Image.blend(self.blank.crop(box), page.crop(box), .16), box)
+        photo = Image.fromarray((np.asarray(page) * .82).astype(np.uint8))
+        marks = find_marks(photo, self.blank)
+        reading = read_vote(marks, self.fields, compared_blank=True)
+        self.assertEqual(reading.status, "需複核")
+        self.assertEqual(set(reading.names), {NAMES[0], NAMES[2]})
+
     def test_printed_red_and_new_black_ink(self):
         ref = self.blank.copy()
         ImageDraw.Draw(ref).rectangle((12, 20, 24, 53), fill="red")
@@ -161,6 +171,24 @@ class BallotTests(unittest.TestCase):
         marks = find_marks(page, self.blank)
         self.assertIn(stroke, [mark.box for mark in marks])
         self.assertEqual(read_vote(marks, self.fields, compared_blank=True).status, "需複核")
+
+    def test_darker_red_stroke_on_a_dim_portrait_requires_review(self):
+        page = example(CASES[0])
+        ImageDraw.Draw(page).line((826, 393, 866, 393), fill="#931323", width=4)
+        photo = Image.fromarray((np.asarray(page) * .82).astype(np.uint8))
+        marks = find_marks(photo, self.blank)
+        self.assertEqual(read_vote(marks, self.fields, compared_blank=True).status, "需複核")
+        self.assertEqual(len(marks), 2)
+        x, y, right, bottom = marks[1].box
+        self.assertTrue(x <= 830 and right >= 862 and y <= 394 <= bottom)
+
+    def test_dim_shifted_print_does_not_add_a_portrait_mark(self):
+        shifted = self.blank.transform(
+            self.blank.size, Image.Transform.AFFINE, (1, 0, 2, 0, 1, 2), fillcolor="white"
+        )
+        light = np.linspace(.74, .86, shifted.width)[None, :, None] * [1.01, .95, .98]
+        photo = Image.fromarray((np.asarray(shifted) * light).astype(np.uint8))
+        self.assertEqual(find_marks(photo, self.blank), [])
 
     def test_missing_faint_and_clipped(self):
         self.assertEqual(read_vote([], self.fields, matches_blank=True).status, "疑似無效")

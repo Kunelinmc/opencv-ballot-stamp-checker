@@ -195,7 +195,8 @@ def _camera_ink(rgb, ref, paper):
 
     # Allow for print bleed and small residual registration differences.
     near = np.ones((11, 11), np.uint8)
-    red = red_excess(flat) - np.maximum(0, cv2.dilate(red_excess(reference), near))
+    reference_red = red_excess(reference)
+    red = red_excess(flat) - np.maximum(0, cv2.dilate(reference_red, near))
     gray = cv2.cvtColor(flat, cv2.COLOR_RGB2GRAY)
     dark = cv2.erode(cv2.cvtColor(reference, cv2.COLOR_RGB2GRAY), near) - gray
 
@@ -213,7 +214,17 @@ def _camera_ink(rgb, ref, paper):
     dark_limit = np.maximum(
         np.maximum(54, 21 * gain), 3.5 * paper_mean(np.minimum(65, luma_noise))
     )
-    red_body = red > 0.5 * red_limit
+    # A dark red stroke on red print can lose red-channel brightness while
+    # adding little luminance contrast or red excess. Compare against the
+    # darkest nearby reference red, only inside continuous printed color.
+    red_loss = cv2.erode(reference[:, :, 0], near) - flat[:, :, 0]
+    on_red = (cv2.erode(reference_red, near) > red_limit) & (dark > dark_limit / 3)
+    dark = np.where(on_red, np.hypot(dark, np.maximum(0, red_loss)), dark)
+    # On unprinted paper, coincident weak color and luminance changes can
+    # preserve a faint ring. The core or stamp-shape check still has to pass.
+    red_body = (red > 0.5 * red_limit) | (
+        (paper != 0) & (red > red_limit / 3) & (dark > dark_limit / 3)
+    )
     body = (red_body | (dark > 0.63 * dark_limit)).astype(np.uint8)
     # Printed colors can shift under clipped highlights. Weak red needs
     # corroborating darkening before it can start a new mark.

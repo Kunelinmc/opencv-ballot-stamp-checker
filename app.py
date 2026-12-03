@@ -28,6 +28,7 @@ def load_sample_catalog():
     cases = catalog["cases"]
     if not isinstance(cases, list) or not cases:
         raise ValueError("清單內沒有範例。")
+    cases = cases + catalog.get("webcam_cases", [])
     for case in cases:
         if not isinstance(case, dict) or not all(isinstance(case.get(key), str) and case[key].strip()
                                                  for key in ("file", "scenario")):

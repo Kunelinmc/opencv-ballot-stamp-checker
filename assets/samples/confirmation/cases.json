@@ -1,0 +1,433 @@
+{
+  "columns": [
+    "1",
+    "2",
+    "3"
+  ],
+  "layout": "../ballot-layout.json",
+  "path_base": "assets/samples",
+  "seed": 90610391,
+  "opencv": "4.9.0",
+  "numpy": "1.26.0",
+  "cases": [
+    {
+      "file": "confirmation/01.jpg",
+      "scenario": "明亮空白票，印刷邊線完整",
+      "status": "疑似無效",
+      "candidates": [],
+      "marks": [],
+      "sha256": "a4256137a65bc2fbcb027a054df6f044f7d0f97a0b03a133f54a64dfb939ba0f"
+    },
+    {
+      "file": "confirmation/02.jpg",
+      "scenario": "側向暖光與第三欄偏右圈印",
+      "status": "位置初判有效",
+      "candidates": [
+        "3"
+      ],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "3"
+          ]
+        }
+      ],
+      "sha256": "36f7e749e4ddce24e145d0a545b7c2b00d68fb4b905d374f344813b680076957"
+    },
+    {
+      "file": "confirmation/03.jpg",
+      "scenario": "下方第一二欄交界的圈印",
+      "status": "需複核",
+      "candidates": [],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "1",
+            "2"
+          ]
+        }
+      ],
+      "sha256": "6ca536ce47684f8978478af3dc8290b43d009280852f2c4f5a386d6a431c5def"
+    },
+    {
+      "file": "confirmation/04.jpg",
+      "scenario": "第二欄紅圈印與藍色方章",
+      "status": "疑似無效",
+      "candidates": [
+        "2"
+      ],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "2"
+          ]
+        },
+        {
+          "kind": "疑似方框私章",
+          "columns": [
+            "2"
+          ]
+        }
+      ],
+      "sha256": "5f3e2de1173273e341821c11286da8645aac4220dd2e3f701386762e87296aaa"
+    },
+    {
+      "file": "confirmation/05.jpg",
+      "scenario": "第二欄淡圈印與格線被反光抹去",
+      "status": "位置初判有效",
+      "candidates": [
+        "2"
+      ],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "2"
+          ]
+        }
+      ],
+      "retake_reason": "局部過曝",
+      "sha256": "eafdf57f95dcd460b58497f9cf56e61883989ff8ffcccd67b57f8339bd93a8ed"
+    },
+    {
+      "file": "confirmation/06.jpg",
+      "scenario": "高增益彩噪下的空白票",
+      "status": "疑似無效",
+      "candidates": [],
+      "marks": [],
+      "sha256": "08ae412cc53ebff1ce29a7e0c95ede6a33cdd9b26971bf2c2b2ea2f55c40edd0"
+    },
+    {
+      "file": "confirmation/07.jpg",
+      "scenario": "高增益陰影下的淡紅圈印",
+      "status": "位置初判有效",
+      "candidates": [
+        "1"
+      ],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "1"
+          ]
+        }
+      ],
+      "sha256": "1d3f6a950727ab9b1903674f4714f81dfe33bf6e598ecfdef90134f1fd9cf498"
+    },
+    {
+      "file": "confirmation/08.jpg",
+      "scenario": "第二欄的上、下兩印與輕微失焦",
+      "status": "位置初判有效",
+      "candidates": [
+        "2"
+      ],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "2"
+          ]
+        },
+        {
+          "kind": "圈選章",
+          "columns": [
+            "2"
+          ]
+        }
+      ],
+      "sha256": "a5330d5e988b79d45a8a769e2d8e1c33c0463f3a103525193bf0544682d9fff6"
+    },
+    {
+      "file": "confirmation/09.jpg",
+      "scenario": "斜側混光下的第一三欄複選",
+      "status": "疑似無效",
+      "candidates": [
+        "1",
+        "3"
+      ],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "1"
+          ]
+        },
+        {
+          "kind": "圈選章",
+          "columns": [
+            "3"
+          ]
+        }
+      ],
+      "sha256": "e61b9248c303a94c86cf5e1cdef83825fbc6598f06ad7d45412ec69668fc6a98"
+    },
+    {
+      "file": "confirmation/10.jpg",
+      "scenario": "下緣截掉同欄雙印中的一枚",
+      "status": "位置初判有效",
+      "candidates": [
+        "2"
+      ],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "2"
+          ]
+        },
+        {
+          "kind": "圈選章",
+          "columns": [
+            "2"
+          ]
+        }
+      ],
+      "retake_reason": "範圍不全",
+      "sha256": "a4aa452271ff98f1e3120152dbdf196bbc253690acf00d16683507660326f999"
+    },
+    {
+      "file": "confirmation/11.jpg",
+      "scenario": "大角度側拍第三欄圈印",
+      "status": "位置初判有效",
+      "candidates": [
+        "3"
+      ],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "3"
+          ]
+        }
+      ],
+      "sha256": "6b260d16f749578fc42ef867f4cc69d448b29f9bfde0474396e4b76910002b3f"
+    },
+    {
+      "file": "confirmation/12.jpg",
+      "scenario": "串流壓縮下靠近第二欄右界的圈印",
+      "status": "位置初判有效",
+      "candidates": [
+        "2"
+      ],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "2"
+          ]
+        }
+      ],
+      "sha256": "168136d5e2d0c419bf91ce2d3ec15c59ccf35d122f990dec6f088f1db0471b56"
+    },
+    {
+      "file": "confirmation/13.jpg",
+      "scenario": "亮白紙面上的第一欄淡印",
+      "status": "位置初判有效",
+      "candidates": [
+        "1"
+      ],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "1"
+          ]
+        }
+      ],
+      "sha256": "89286e808c1986d3c284b7653789e767b43888ee2f4861d82f69224dcc63a60f"
+    },
+    {
+      "file": "confirmation/14.jpg",
+      "scenario": "空票第三欄及格線受局部反光遮蔽",
+      "status": "疑似無效",
+      "candidates": [],
+      "marks": [],
+      "retake_reason": "局部過曝",
+      "sha256": "4a04f29092ccf36ee54e85bce5d1027c53c57b2e1cf17cc256e3068b9fe01c8a"
+    },
+    {
+      "file": "confirmation/15.jpg",
+      "scenario": "偏冷光源下的同欄兩枚小圈印",
+      "status": "位置初判有效",
+      "candidates": [
+        "3"
+      ],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "3"
+          ]
+        },
+        {
+          "kind": "圈選章",
+          "columns": [
+            "3"
+          ]
+        }
+      ],
+      "sha256": "9a8cde804b1a44d439e074f626c7664fd962a5c34a05609903fef7910daa655c"
+    },
+    {
+      "file": "confirmation/16.jpg",
+      "scenario": "斜拍下橫跨第二三欄的圈印",
+      "status": "需複核",
+      "candidates": [],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "2",
+            "3"
+          ]
+        }
+      ],
+      "sha256": "cfe28f93eed7b19f0a1fad84b26c500f073a3fb89663fa3dbd31cbb61c9a9ab7"
+    },
+    {
+      "file": "confirmation/17.jpg",
+      "scenario": "暗室側光照在第一欄圈印",
+      "status": "位置初判有效",
+      "candidates": [
+        "1"
+      ],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "1"
+          ]
+        }
+      ],
+      "sha256": "9b0e2db86e77f75f624c697e8a3a20ceb59ecca3098f60732a6eda792c771ae1"
+    },
+    {
+      "file": "confirmation/18.jpg",
+      "scenario": "左側未完整入鏡，第三欄圈印仍清楚",
+      "status": "位置初判有效",
+      "candidates": [
+        "3"
+      ],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "3"
+          ]
+        }
+      ],
+      "retake_reason": "範圍不全",
+      "sha256": "72738c33958356fcda8a22ff90b4b8bc4040873fac264c980ed0d29a47de567a"
+    },
+    {
+      "file": "confirmation/19.jpg",
+      "scenario": "偏暖票面上僅有藍色方章",
+      "status": "疑似無效",
+      "candidates": [],
+      "marks": [
+        {
+          "kind": "疑似方框私章",
+          "columns": [
+            "1"
+          ]
+        }
+      ],
+      "sha256": "cf833f962df6623e165af63ef44a699404240251021be236170b72e79d0b802c"
+    },
+    {
+      "file": "confirmation/20.jpg",
+      "scenario": "低解析度底列圈印",
+      "status": "位置初判有效",
+      "candidates": [
+        "3"
+      ],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "3"
+          ]
+        }
+      ],
+      "sha256": "5026a2ca4bb16eae990ed675313426c2fd411c1ede324be6136b72b01ab9a885"
+    },
+    {
+      "file": "confirmation/21.jpg",
+      "scenario": "下半部反光遮蔽第一欄圈印與邊線",
+      "status": "疑似無效",
+      "candidates": [
+        "1",
+        "2"
+      ],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "1"
+          ]
+        },
+        {
+          "kind": "圈選章",
+          "columns": [
+            "2"
+          ]
+        }
+      ],
+      "retake_reason": "局部過曝",
+      "sha256": "685562f6c8dc804bb2072b1bcdfb4e9b498f5bbec9999bf3f690e3b53ba53910"
+    },
+    {
+      "file": "confirmation/22.jpg",
+      "scenario": "上、下位置不同的第二三欄圈印",
+      "status": "疑似無效",
+      "candidates": [
+        "2",
+        "3"
+      ],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "2"
+          ]
+        },
+        {
+          "kind": "圈選章",
+          "columns": [
+            "3"
+          ]
+        }
+      ],
+      "sha256": "3821b56dc7d9bd472154cf74f7a1fb91802f097ac626f852d66e156f5f2b34ce"
+    },
+    {
+      "file": "confirmation/23.jpg",
+      "scenario": "右緣裁掉部分第三欄的空票",
+      "status": "疑似無效",
+      "candidates": [],
+      "marks": [],
+      "retake_reason": "範圍不全",
+      "sha256": "212a2ba4aada3c9485c4251316d97d753b8e92f42959132ff894ac23ec791cf5"
+    },
+    {
+      "file": "confirmation/24.jpg",
+      "scenario": "輕微失焦的第二欄偏左圈印",
+      "status": "位置初判有效",
+      "candidates": [
+        "2"
+      ],
+      "marks": [
+        {
+          "kind": "圈選章",
+          "columns": [
+            "2"
+          ]
+        }
+      ],
+      "sha256": "73b9646757af7317fd23bdec9a179e55e3045742c2c6413ff94ad13425ac2b41"
+    }
+  ]
+}

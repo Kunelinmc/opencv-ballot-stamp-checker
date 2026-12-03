@@ -76,6 +76,46 @@ class WebcamTests(unittest.TestCase):
         self.panel.destroy()
         self.assertTrue(self.released.wait(2))
 
+    def test_glare_from_file_and_camera_requests_retake_then_clears(self):
+        panel = self.panel
+        panel.load(SAMPLES / "02.png")
+        panel.confirm()
+        expected_reading = panel.result
+        panel.show_annotations.set(True)
+        panel.render()
+        self.assertTrue(panel.canvas.find_withtag("rect"))
+        path = SAMPLES / "webcam" / "15.jpg"
+        panel.load(path)
+        self.assertIn("局部過曝", panel.reason.get())
+        self.assertIn("第 3 欄", panel.reason.get())
+        reason = panel.reason.get()
+        self.assertFalse(panel.confirm_button.winfo_manager())
+        self.assertEqual(panel.marks, [])
+        self.assertEqual(panel.result.names, ())
+        self.assertEqual(panel.fields, [])
+        self.assertFalse(panel.canvas.find_withtag("rect"))
+        panel.confirm()
+        self.assertFalse(panel.confirmed)
+
+        with Image.open(path) as photo:
+            clipped = cv2.cvtColor(np.asarray(photo.convert("RGB")), cv2.COLOR_RGB2BGR)
+        for frame, expected in ((clipped, "需重拍"), (self.frame, "待核對欄位")):
+            self.device.read.return_value = (True, frame)
+            self.released.clear()
+            panel.webcam_button.invoke()
+            dialog = panel.webcam
+            self.wait_for(lambda: dialog.shutter.instate(["!disabled"]))
+            dialog.shutter.invoke()
+            self.assertTrue(self.released.wait(2))
+            self.assertEqual(panel.state.get(), expected)
+            if expected == "需重拍":
+                self.assertEqual(panel.reason.get(), reason)
+                self.assertFalse(panel.canvas.find_withtag("rect"))
+        panel.confirm_button.invoke()
+        self.assertEqual(panel.result, expected_reading)
+        self.assertEqual(panel.result.names, (NAMES[1],))
+        self.assertNotIn("重拍", panel.reason.get())
+
     def test_camera_warms_up_then_disconnects_without_reusing_stale_frame(self):
         first = True
         disconnected = Event()

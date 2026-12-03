@@ -5,7 +5,7 @@ import numpy as np
 from PIL import Image
 
 from detect import align_to_template, find_marks, load_layout, read_vote
-from tests.helpers import CASES, FIXTURES, LAYOUT, NAMES, example, photograph
+from tests.helpers import CASES, FIXTURES, LAYOUT, NAMES, SAMPLES, example, photograph
 
 
 class AlignmentTests(unittest.TestCase):
@@ -30,6 +30,23 @@ class AlignmentTests(unittest.TestCase):
         result = align_to_template(cropped, self.layout.template)
         self.assertFalse(result.ok)
         self.assertTrue(result.incomplete, result.message)
+
+    def test_webcam_warm_light_motion_blur_and_oblique_focus(self):
+        for number in (14, 17, 21):
+            with self.subTest(number=number), Image.open(SAMPLES / "webcam" / f"{number}.jpg") as photo:
+                result = align_to_template(photo, self.layout.template, zones=self.layout.labels)
+                self.assertTrue(result.ok, result.message)
+                self.assertGreaterEqual(result.score, .85)
+
+    def test_high_noise_photo_centres_the_printed_rules(self):
+        with Image.open(SAMPLES / "webcam" / "13.jpg") as photo:
+            result = align_to_template(photo, self.layout.template, zones=self.layout.labels)
+        self.assertTrue(result.ok, result.message)
+        # Intersections measured at the ink centerlines of the large left-hand frame.
+        template = np.float32([[54.8, 96.7], [453.2, 96.7], [453.2, 688.2], [54.8, 688.2]])
+        measured = np.float32([[164.8, 150.7], [501, 133.8], [540.7, 616.9], [198.7, 637.1]])
+        projected = cv2.perspectiveTransform(template[None], result.matrix)[0]
+        self.assertLess(np.abs(projected - measured).max(), 1)
 
     def test_low_detail_form_recovers_from_printed_rule_corners(self):
         grid = np.full((280, 400, 3), 255, np.uint8)
