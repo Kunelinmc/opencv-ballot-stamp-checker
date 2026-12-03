@@ -166,62 +166,215 @@ def private_seal_shape(crop):
     return "形狀待查"
 
 
+def _camera_ink(rgb, ref, paper):
+    """Compare local, white-balanced ink densities in an aligned photograph."""
+    raw = rgb.astype(np.float32)
+    smooth = cv2.GaussianBlur(raw, (0, 0), 1.2)
+    paper = paper.astype(np.float32)
+    window = (49, 49)
+    count = cv2.boxFilter(paper, -1, window, normalize=False)
+
+    def paper_mean(samples):
+        weights = paper if samples.ndim == 2 else paper[:, :, None]
+        divisor = count if samples.ndim == 2 else count[:, :, None]
+        return cv2.boxFilter(
+            samples * weights, -1, window, normalize=False
+        ) / np.maximum(1, divisor)
+
+    white = np.where(
+        count[:, :, None] > 5,
+        paper_mean(smooth),
+        cv2.dilate(smooth, np.ones(window, np.uint8)),
+    )
+    gain = 255 / np.maximum(22, cv2.GaussianBlur(white, (0, 0), 4))
+    flat = np.minimum(270, smooth * gain)
+    reference = cv2.GaussianBlur(ref.astype(np.float32), (0, 0), 1.2)
+
+    def red_excess(colors):
+        return colors[:, :, 0] - np.maximum(colors[:, :, 1], colors[:, :, 2])
+
+    # Allow for print bleed and small residual registration differences.
+    near = np.ones((11, 11), np.uint8)
+    red = red_excess(flat) - np.maximum(0, cv2.dilate(red_excess(reference), near))
+    gray = cv2.cvtColor(flat, cv2.COLOR_RGB2GRAY)
+    dark = cv2.erode(cv2.cvtColor(reference, cv2.COLOR_RGB2GRAY), near) - gray
+
+    # The local noise floor rises in shadows after white balancing. Estimate
+    # it from high-frequency camera residuals on paper in each channel.
+    residual = (raw - smooth) * gain
+    chroma_noise = np.abs(
+        residual[:, :, 0] - 0.5 * (residual[:, :, 1] + residual[:, :, 2])
+    )
+    luma_noise = np.abs(cv2.cvtColor(residual, cv2.COLOR_RGB2GRAY))
+    gain = gain.max(axis=2)
+    red_limit = np.maximum(
+        np.maximum(36, 13 * gain), 5 * paper_mean(np.minimum(45, chroma_noise))
+    )
+    dark_limit = np.maximum(
+        np.maximum(54, 21 * gain), 3.5 * paper_mean(np.minimum(65, luma_noise))
+    )
+    red_body = red > 0.5 * red_limit
+    body = (red_body | (dark > 0.63 * dark_limit)).astype(np.uint8)
+    # Printed colors can shift under clipped highlights. Weak red needs
+    # corroborating darkening before it can start a new mark.
+    core = (dark > dark_limit) | (
+        (red > red_limit) & ((dark > 0.38 * dark_limit) | (red > 68))
+    )
+    # Paper/desk mixing can darken the rim. Keep clipped strokes with clear
+    # red color or a darkening of at least half the white-balanced range.
+    rim = min(body.shape) // 100
+    if rim:
+        support = (red > red_limit) | (dark > np.maximum(128, 2 * dark_limit))
+        support[rim:-rim, rim:-rim] = True
+        core &= support
+    return red, dark, red_body, body, core
+
+
+def _dark_kind(shape):
+    if shape == "圈選章":
+        return "圈選圖樣相符，印色待查"
+    if shape == "形狀待查":
+        return "新增深色筆跡"
+    return shape
+
+
+def _contrast_shape(scores, region, pixels):
+    # A camera may blur chroma more than luminance, especially after JPEG
+    # encoding. Separate the stroke from optical blur at its local contrast.
+    for score in scores:
+        patch = np.where(pixels, np.clip(score[region], 0, 255), 0).astype(np.uint8)
+        _, glyph = cv2.threshold(patch, 0, 1, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+        left, top, w, h = cv2.boundingRect(glyph)
+        if w and h:
+            kind = classify_shape(glyph[top : top + h, left : left + w])
+            if kind != "形狀待查":
+                return kind
+    return "形狀待查"
+
+
+def _camera_marks(rgb, ref, paper):
+    red, dark, red_body, body, core = _camera_ink(rgb, ref, paper)
+    marks = []
+    contours = cv2.findContours(body, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if max(w, h) < 10 or w * h < 30:
+            continue
+        region = np.s_[y : y + h, x : x + w]
+        enclosed = np.zeros((h, w), np.uint8)
+        cv2.drawContours(enclosed, [contour], -1, 1, cv2.FILLED, offset=(-x, -y))
+        pixels = (enclosed & body[region]) != 0
+        strong = core[region] & pixels
+        strong_count = np.count_nonzero(strong)
+        if strong_count < max(10, pixels.sum() * 0.10):
+            # A faint stamp may never reach the core threshold. Its outer
+            # ring and handed inner strokes must still match in the color
+            # channel alone, at the local noise-adjusted body threshold.
+            if min(w, h) < 14 or not 0.73 <= w / h <= 1.36:
+                continue
+            pixels &= red_body[region]
+            kind = classify_shape(pixels.astype(np.uint8))
+            if kind not in ("圈選章", "疑似反印"):
+                continue
+            is_red = True
+        else:
+            is_red = np.count_nonzero(red_body[region] & strong) > 0.5 * strong_count
+            kind = _contrast_shape((red, dark) if is_red else (dark,), region, pixels)
+            if not is_red and kind == "形狀待查":
+                # Thin lettering inside a private seal can disappear when
+                # thresholding the frame's much stronger strokes.
+                kind = private_seal_shape(pixels.astype(np.uint8))
+        level = float(np.median(red[region][pixels])) if is_red else 0.0
+        if not is_red:
+            kind = _dark_kind(kind)
+        if x == 0 or y == 0 or x + w == rgb.shape[1] or y + h == rgb.shape[0]:
+            kind = "影像邊緣"
+        marks.append(Mark((x, y, x + w - 1, y + h - 1), kind, level, pixels))
+    return sorted(marks, key=lambda m: (m.box[1], m.box[0]))
+
+
 def find_marks(image, blank=None):
     rgb = np.asarray(image.convert("RGB"))
-    ink, strength = red_ink(rgb)
-    marks = []
     if blank is not None:
         if blank.size != image.size:
             raise ValueError("空白票樣與選票的像素尺寸須相同。")
         ref = np.asarray(blank.convert("RGB"))
-        ref_mask, _ = red_ink(ref)
         original_error = cv2.absdiff(rgb, ref).max(axis=2)
+        # Sample the interior of unprinted areas so resampling a printed
+        # edge cannot masquerade as a widespread change in paper color.
+        paper = (
+            cv2.erode(
+                (ref.min(axis=2) > 235).astype(np.uint8), np.ones((9, 9), np.uint8)
+            )
+            != 0
+        )
+        if np.count_nonzero(paper & (original_error > 5)) > 0.10 * np.count_nonzero(
+            paper
+        ):
+            return _camera_marks(rgb, ref, paper)
+        # A bright photo may reproduce white paper almost exactly. Check
+        # whether blurring the reference explains widespread changes in print.
+        softened = cv2.GaussianBlur(ref, (5, 5), 1.25)
+        softened_error = cv2.absdiff(rgb, softened).max(axis=2)
+        print_pixels = ref.max(axis=2) < 170
+        blur_gain = cv2.subtract(original_error, softened_error)
+        if np.count_nonzero(print_pixels & (blur_gain > 8)) > max(
+            40, 0.15 * np.count_nonzero(print_pixels)
+        ):
+            return _camera_marks(rgb, ref, paper)
+    ink, strength = red_ink(rgb)
+    marks = []
+    if blank is not None:
+        ref_mask, _ = red_ink(ref)
         similar = original_error <= 22
         if ref_mask.any():
             ink[(ref_mask != 0) & similar] = 0
             near_print = cv2.dilate(ref_mask, np.ones((5, 5), np.uint8)) != 0
-            softened = cv2.GaussianBlur(ref, (5, 5), 1.25)
-            softened_error = cv2.absdiff(rgb, softened).max(axis=2)
             # Blur also lightens the dark side of a printed edge. Require that
             # nearby evidence before discarding a pink stroke as colour bleed.
             lighter = cv2.subtract(rgb, ref).max(axis=2) > 4
             blur_evidence = lighter & (softened_error < original_error)
-            near_blur = cv2.dilate(blur_evidence.astype(np.uint8), np.ones((9, 9), np.uint8)) != 0
+            near_blur = (
+                cv2.dilate(blur_evidence.astype(np.uint8), np.ones((9, 9), np.uint8))
+                != 0
+            )
             ink[near_print & near_blur & (similar | (softened_error <= 22))] = 0
         # Newly added dark or blue strokes can be separated from printed text
         # only when the user supplies a registered blank of this exact form.
-        gray = normalize_lighting(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)).astype(np.int16)
+        gray = normalize_lighting(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)).astype(
+            np.int16
+        )
         ref_gray = normalize_lighting(cv2.cvtColor(ref, cv2.COLOR_RGB2GRAY))
         ref_dark = cv2.erode(ref_gray, np.ones((3, 3), np.uint8)).astype(np.int16)
-        new_dark = ((ref_dark - gray > 52) & (gray < 175) & (ink == 0) & ~similar).astype(np.uint8)
-        for c in cv2.findContours(new_dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        new_dark = (
+            (ref_dark - gray > 52) & (gray < 175) & (ink == 0) & ~similar
+        ).astype(np.uint8)
+        for c in cv2.findContours(new_dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[
+            0
+        ]:
             x, y, w, h = cv2.boundingRect(c)
-            crop = new_dark[y:y+h, x:x+w]
-            if w*h < 16 or cv2.countNonZero(crop) < 10:
+            crop = new_dark[y : y + h, x : x + w]
+            if w * h < 16 or cv2.countNonZero(crop) < 10:
                 continue
             shape = classify_shape(crop)
-            if x == 0 or y == 0 or x+w == image.width or y+h == image.height:
+            if x == 0 or y == 0 or x + w == image.width or y + h == image.height:
                 kind = "影像邊緣"
-            elif shape in PRIVATE_SEALS or shape == "疑似反印":
-                kind = shape
-            elif shape == "圈選章":
-                kind = "圈選圖樣相符，印色待查"
             else:
-                kind = "新增深色筆跡"
-            marks.append(Mark((x, y, x+w-1, y+h-1), kind, 0, crop != 0))
+                kind = _dark_kind(shape)
+            marks.append(Mark((x, y, x + w - 1, y + h - 1), kind, 0, crop != 0))
     contours, _ = cv2.findContours(ink, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     for contour in contours:
         x, y, w, h = cv2.boundingRect(contour)
         if w * h < 6:
             continue
-        crop = ink[y:y+h, x:x+w]
+        crop = ink[y : y + h, x : x + w]
         if cv2.countNonZero(crop) < 5:
             continue
         kind = classify_shape(crop)
-        level = float(np.median(strength[y:y+h, x:x+w][crop != 0]))
+        level = float(np.median(strength[y : y + h, x : x + w][crop != 0]))
         if x == 0 or y == 0 or x + w == image.width or y + h == image.height:
             kind = "影像邊緣"
-        marks.append(Mark((x, y, x+w-1, y+h-1), kind, level, crop != 0))
+        marks.append(Mark((x, y, x + w - 1, y + h - 1), kind, level, crop != 0))
     return sorted(marks, key=lambda m: (m.box[1], m.box[0]))
 
 
@@ -242,11 +395,11 @@ def zone_shares(mark, zones, count):
     x0, y0, x1, y1 = mark.box
     if x0 < 0 or y0 < 0 or x1 >= zones.shape[1] or y1 >= zones.shape[0]:
         raise ValueError("印跡超出分區遮罩範圍，選票與遮罩尺寸不一致。")
-    region = zones[y0:y1+1, x0:x1+1]
+    region = zones[y0 : y1 + 1, x0 : x1 + 1]
     pixels = mark.pixels
     if pixels is None or pixels.shape != region.shape or not pixels.any():
         pixels = np.ones(region.shape, bool)
-    counts = np.bincount(region[pixels].ravel(), minlength=count + 1)[:count + 1]
+    counts = np.bincount(region[pixels].ravel(), minlength=count + 1)[: count + 1]
     return counts / max(1, counts.sum())
 
 
@@ -265,7 +418,7 @@ def read_vote(marks, fields, *, matches_blank=False, compared_blank=False, zones
         if zones is not None:
             shares = zone_shares(mark, zones, len(fields))
             touched = [i for i in range(1, len(fields) + 1) if shares[i] >= ZONE_TOUCH]
-            hits = tuple(fields[i-1].name for i in touched)
+            hits = tuple(fields[i - 1].name for i in touched)
         else:
             hits = tuple(f.name for f in fields if intersects(box, f.box))
         assignments.append(hits)
@@ -282,9 +435,12 @@ def read_vote(marks, fields, *, matches_blank=False, compared_blank=False, zones
             continue
         # A clear impression may extend into an unassigned gutter or margin.
         # Any contact with two candidate boxes still requires human review.
-        cx, cy = (box[0]+box[2])/2, (box[1]+box[3])/2
-        owners = [f for f in fields if min(cx-f.box[0], cy-f.box[1],
-                                            f.box[2]-cx, f.box[3]-cy) > 2]
+        cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        owners = [
+            f
+            for f in fields
+            if min(cx - f.box[0], cy - f.box[1], f.box[2] - cx, f.box[3] - cy) > 2
+        ]
         if len(owners) == len(hits) == 1:
             attributed.append(owners[0].name)
         else:
@@ -296,20 +452,38 @@ def read_vote(marks, fields, *, matches_blank=False, compared_blank=False, zones
     elif not marks and matches_blank:
         state, reason = "疑似無效", "影像與已核對的空白票樣逐像素相同，疑似完全空白票。"
     elif not marks:
-        state, reason = "需複核", "未檢出紅色圈印。請核對是否空白、印色過淡或影像為灰階。"
+        state, reason = (
+            "需複核",
+            "未檢出紅色圈印。請核對是否空白、印色過淡或影像為灰階。",
+        )
     elif any(m.kind in PRIVATE_SEALS for m in marks):
         if compared_blank:
-            state, reason = "疑似無效", "比對空白票樣後仍有疑似私章。請核對原票，確認是否另蓋私章。"
+            state, reason = (
+                "疑似無效",
+                "比對空白票樣後仍有疑似私章。請核對原票，確認是否另蓋私章。",
+            )
         else:
-            state, reason = "需複核", "有框內帶文字狀筆畫的疑似私章。請比對空白票樣，排除票面原有的印刷圖樣。"
+            state, reason = (
+                "需複核",
+                "有框內帶文字狀筆畫的疑似私章。請比對空白票樣，排除票面原有的印刷圖樣。",
+            )
     elif uncertain:
-        state, reason = "需複核", "影像有" + "、".join(dict.fromkeys(uncertain)) + "，請核對原票。"
+        state, reason = (
+            "需複核",
+            "影像有" + "、".join(dict.fromkeys(uncertain)) + "，請核對原票。",
+        )
     elif len(names) > 1:
         levels = [m.strength for m in marks]
         if min(levels) < 0.55 * max(levels):
-            state, reason = "需複核", "不同欄位的圈印深淺差異明顯，請核對是否為折疊反印。"
+            state, reason = (
+                "需複核",
+                "不同欄位的圈印深淺差異明顯，請核對是否為折疊反印。",
+            )
         else:
-            state, reason = "疑似無效", "至少兩位候選人欄內各有清楚圈印，請核對是否確實複選。"
+            state, reason = (
+                "疑似無效",
+                "至少兩位候選人欄內各有清楚圈印，請核對是否確實複選。",
+            )
     else:
         state, reason = "位置初判有效", f"{len(marks)} 枚清楚圈印均可歸屬同一候選人。"
     return Reading(state, reason, names, tuple(assignments), tuple(attributed))
@@ -320,33 +494,46 @@ def suggest_columns(image, *, expected_count=None):
     height, width = image.height, image.width
     scale = min(1, 1500 / max(height, width))
     rgb = np.asarray(image.convert("RGB"))
-    small = cv2.resize(rgb, (max(1, round(width*scale)), max(1, round(height*scale))),
-                       interpolation=cv2.INTER_AREA) if scale < 1 else rgb
+    small = (
+        cv2.resize(
+            rgb,
+            (max(1, round(width * scale)), max(1, round(height * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+        if scale < 1
+        else rgb
+    )
     gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
     gray[red_ink(small)[0] != 0] = 255
     dark = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
     h, w = dark.shape
-    v = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((max(12, h//9), 1), np.uint8))
+    v = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((max(12, h // 9), 1), np.uint8))
     bars = []
     for c in cv2.findContours(v, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         x, y, bw, bh = cv2.boundingRect(c)
-        if bh >= h * 0.24 and bw <= max(9, w * .025):
+        if bh >= h * 0.24 and bw <= max(9, w * 0.025):
             bars.append((x + bw // 2, y, y + bh - 1))
     if len(bars) < 3:
         return []
     # Headers, outer ticket borders and other unrelated tall rules must not
     # become a candidate. Group lines by their top and bottom coordinates.
     tol = max(4, h * 0.025)
-    group = max(([z for z in bars if abs(z[1]-b[1]) <= tol and abs(z[2]-b[2]) <= tol] for b in bars), key=len)
+    group = max(
+        (
+            [z for z in bars if abs(z[1] - b[1]) <= tol and abs(z[2] - b[2]) <= tol]
+            for b in bars
+        ),
+        key=len,
+    )
     group.sort()
     result = []
     for (x0, y0, b0), (x1, y1, b1) in zip(group, group[1:]):
-        if x1-x0 < max(12, w * 0.028):
+        if x1 - x0 < max(12, w * 0.028):
             continue
         y, b = max(y0, y1), min(b0, b1)
         # Some formats have a wide white gutter between adjacent candidates.
         # A real column has horizontal rules joining its two vertical lines.
-        strip = dark[y:b+1, x0+2:x1-1]
+        strip = dark[y : b + 1, x0 + 2 : x1 - 1]
         if not strip.size or np.count_nonzero(np.mean(strip > 0, axis=1) >= 0.72) < 2:
             continue
         result.append(tuple(round(z / scale) for z in (x0, y, x1, b)))
@@ -355,14 +542,13 @@ def suggest_columns(image, *, expected_count=None):
     if expected_count is not None and 1 < expected_count < len(result):
         runs = []
         for start in range(len(result) - expected_count + 1):
-            cells = result[start:start+expected_count]
-            widths = [right-left for left, _, right, _ in cells]
-            if max(widths) - min(widths) <= max(3, min(widths) * .05):
+            cells = result[start : start + expected_count]
+            widths = [right - left for left, _, right, _ in cells]
+            if max(widths) - min(widths) <= max(3, min(widths) * 0.05):
                 runs.append(cells)
         if len(runs) == 1:
             return runs[0]
     return result
-
 
 
 # ---------------------------------------------------------------------------
@@ -370,8 +556,18 @@ def suggest_columns(image, *, expected_count=None):
 # ---------------------------------------------------------------------------
 
 OUTSIDE = (0, 0, 0)
-ZONE_PALETTE = ((255, 0, 0), (0, 0, 255), (0, 255, 0), (255, 255, 0), (255, 0, 255),
-                (0, 255, 255), (255, 128, 0), (128, 0, 255), (0, 128, 0), (128, 0, 0))
+ZONE_PALETTE = (
+    (255, 0, 0),
+    (0, 0, 255),
+    (0, 255, 0),
+    (255, 255, 0),
+    (255, 0, 255),
+    (0, 255, 255),
+    (255, 128, 0),
+    (128, 0, 255),
+    (0, 128, 0),
+    (128, 0, 0),
+)
 
 
 @dataclass(frozen=True)
@@ -389,7 +585,11 @@ class Layout:
         result = []
         for i, name in enumerate(self.names, 1):
             ys, xs = np.nonzero(self.labels == i)
-            result.append(Field(name, (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))))
+            result.append(
+                Field(
+                    name, (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
+                )
+            )
         return result
 
     @cached_property
@@ -398,9 +598,15 @@ class Layout:
         outlines = []
         for label in range(1, len(self.names) + 1):
             mask = (self.labels == label).astype(np.uint8)
-            contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
-            outlines.append([(contour.reshape(-1, 2), parent == -1)
-                             for contour, (_, _, _, parent) in zip(contours, hierarchy[0])])
+            contours, hierarchy = cv2.findContours(
+                mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE
+            )
+            outlines.append(
+                [
+                    (contour.reshape(-1, 2), parent == -1)
+                    for contour, (_, _, _, parent) in zip(contours, hierarchy[0])
+                ]
+            )
         return outlines
 
 
@@ -408,7 +614,7 @@ def parse_color(value):
     text = value.strip().lstrip("#")
     if len(text) != 6:
         raise ValueError(f"顏色須為 #RRGGBB：{value}")
-    return tuple(int(text[i:i+2], 16) for i in (0, 2, 4))
+    return tuple(int(text[i : i + 2], 16) for i in (0, 2, 4))
 
 
 def zones_from_mask(mask, colors):
@@ -419,13 +625,17 @@ def zones_from_mask(mask, colors):
     for i, color in enumerate(colors, 1):
         hit = np.all(rgb == color, axis=2)
         if not hit.any():
-            raise ValueError(f"遮罩中找不到第 {i} 區的顏色 #{bytes(color).hex().upper()}。")
+            raise ValueError(
+                f"遮罩中找不到第 {i} 區的顏色 #{bytes(color).hex().upper()}。"
+            )
         labels[hit] = i
         known |= hit
     if not known.all():
         stray = int(np.count_nonzero(~known))
-        raise ValueError(f"遮罩有 {stray} 個像素不是黑色或指定的分區顏色。"
-                         "請關閉反鋸齒或柔邊筆刷，並存成 PNG（不可用 JPEG）。")
+        raise ValueError(
+            f"遮罩有 {stray} 個像素不是黑色或指定的分區顏色。"
+            "請關閉反鋸齒或柔邊筆刷，並存成 PNG（不可用 JPEG）。"
+        )
     return labels
 
 
@@ -467,15 +677,19 @@ def save_layout(path, names, boxes, template_name, inset=3):
         raise ValueError(f"最多支援 {len(ZONE_PALETTE)} 個分區。")
     mask = np.zeros((size[1], size[0], 3), np.uint8)
     for (x0, y0, x1, y1), color in zip(boxes, ZONE_PALETTE):
-        mask[y0+inset:y1-inset+1, x0+inset:x1-inset+1] = color
+        mask[y0 + inset : y1 - inset + 1, x0 + inset : x1 - inset + 1] = color
     Image.fromarray(mask).save(mask_path)
     spec = {
         "template": template_name,
         "mask": mask_path.name,
-        "zones": [{"color": "#" + bytes(c).hex().upper(), "name": n}
-                  for n, c in zip(names, ZONE_PALETTE)],
+        "zones": [
+            {"color": "#" + bytes(c).hex().upper(), "name": n}
+            for n, c in zip(names, ZONE_PALETTE)
+        ],
     }
-    path.write_text(json.dumps(spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     return mask_path
 
 
@@ -488,11 +702,11 @@ ALIGN_MIN_SCORE = 0.85
 
 @dataclass(frozen=True)
 class Alignment:
-    image: Image.Image | None      # scan resampled into template pixels
-    matrix: np.ndarray | None      # 3x3, template coordinates -> scan coordinates
-    score: float                   # share of printed template edges found in the result
+    image: Image.Image | None  # scan resampled into template pixels
+    matrix: np.ndarray | None  # 3x3, template coordinates -> scan coordinates
+    score: float  # share of printed template edges found in the result
     message: str
-    incomplete: bool = False       # part of the required area lies outside the scan
+    incomplete: bool = False  # part of the required area lies outside the scan
 
     @property
     def ok(self):
@@ -503,7 +717,9 @@ def normalize_lighting(gray):
     """Divide out slow changes in paper brightness before comparing ink."""
     k = max(15, round(max(gray.shape) / 70)) | 1
     disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-    background = cv2.GaussianBlur(cv2.morphologyEx(gray, cv2.MORPH_CLOSE, disk), (0, 0), k / 2)
+    background = cv2.GaussianBlur(
+        cv2.morphologyEx(gray, cv2.MORPH_CLOSE, disk), (0, 0), k / 2
+    )
     flat = gray.astype(np.float32) / np.maximum(background, 1).astype(np.float32) * 255
     return np.clip(flat, 0, 255).astype(np.uint8)
 
@@ -528,7 +744,7 @@ def printed_lines_match(page, ref):
     kernel = np.ones((3, 3), np.uint8)
     for a, b in (edges, edges[::-1]):
         count = cv2.countNonZero(a)
-        if count < 40 or cv2.countNonZero(a & cv2.dilate(b, kernel)) < count * .90:
+        if count < 40 or cv2.countNonZero(a & cv2.dilate(b, kernel)) < count * 0.90:
             return False
     return True
 
@@ -552,8 +768,11 @@ def edge_agreement(flat_template, flat_image, tolerance=2):
 def _scaled(gray, limit=1600):
     s = min(1.0, limit / max(gray.shape))
     if s < 1:
-        gray = cv2.resize(gray, (round(gray.shape[1]*s), round(gray.shape[0]*s)),
-                          interpolation=cv2.INTER_AREA)
+        gray = cv2.resize(
+            gray,
+            (round(gray.shape[1] * s), round(gray.shape[0] * s)),
+            interpolation=cv2.INTER_AREA,
+        )
     return gray, s
 
 
@@ -581,11 +800,100 @@ def _refine_ecc(small_image, small_template, matrix):
     t = cv2.GaussianBlur(small_template, (5, 5), 0).astype(np.float32)
     i = cv2.GaussianBlur(small_image, (5, 5), 0).astype(np.float32)
     try:
-        _, refined = cv2.findTransformECC(t, i, matrix.astype(np.float32),
-                                          cv2.MOTION_HOMOGRAPHY, criteria, None, 5)
+        _, refined = cv2.findTransformECC(
+            t, i, matrix.astype(np.float32), cv2.MOTION_HOMOGRAPHY, criteria, None, 5
+        )
     except cv2.error:
         return matrix
     return refined.astype(np.float64)
+
+
+def _rule_frames(gray):
+    """Intersections of four long printed rules enclosing a cell, clockwise from its top left."""
+    ink = cv2.adaptiveThreshold(
+        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 9
+    )
+    contours = cv2.findContours(ink, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]
+    frames = []
+    for contour in sorted(contours, key=cv2.contourArea, reverse=True):
+        if cv2.contourArea(contour) < gray.size * 0.01:
+            break
+        quad = cv2.approxPolyDP(contour, 0.012 * cv2.arcLength(contour, True), True)
+        if len(quad) != 4 or not cv2.isContourConvex(quad):
+            continue
+        points = quad[:, 0].astype(np.float32)
+        if cv2.contourArea(points, oriented=True) < 0:
+            points = points[::-1]
+        points = np.roll(points, -np.argmin(points.sum(axis=1)), axis=0)
+        if np.linalg.norm(points - np.roll(points, 1, axis=0), axis=1).min() < 15:
+            continue
+        frames.append(points)
+        if len(frames) == 4:
+            break
+    return frames
+
+
+def _print_contrast(gray):
+    # A defocused or motion-blurred rule can be light grey throughout. Measure
+    # its contrast against nearby paper after smoothing sensor noise.
+    smooth = cv2.GaussianBlur(gray, (0, 0), 1.4)
+    return cv2.subtract(cv2.GaussianBlur(smooth, (0, 0), 6), smooth, dtype=cv2.CV_16S)
+
+
+def _rule_homography(image, template):
+    image_frames = _rule_frames(image)
+    if not image_frames:
+        return None
+    # Rank cell correspondences on printing across the form; identical cells
+    # on their own cannot tell which candidate column they belong to.
+    y, x = np.nonzero(_print_contrast(template) > 24)
+    if len(x) < 40:
+        return None
+    step = max(1, len(x) // 4000)
+    points = np.float32(np.column_stack((x[::step], y[::step]))).reshape(-1, 1, 2)
+    near = cv2.dilate(_print_contrast(image), np.ones((5, 5), np.uint8))
+    best_score, best = 0, None
+    for source in _rule_frames(template):
+        for target in image_frames:
+            matrix = cv2.getPerspectiveTransform(source, target)
+            coords = cv2.perspectiveTransform(points, matrix).reshape(-1, 2)
+            xx, yy = np.rint(coords).astype(np.int64).T
+            inside = (
+                (xx >= 0) & (xx < image.shape[1]) & (yy >= 0) & (yy < image.shape[0])
+            )
+            score = np.count_nonzero(near[yy[inside], xx[inside]] > 16)
+            if score > best_score:
+                best_score, best = score, matrix
+    return best
+
+
+def _contrast_agreement(reference, observed, visible):
+    """Bidirectional printed-ridge coverage on the observed part of the form."""
+
+    def ink_level(contrast):
+        sample = contrast[::4, ::4][visible[::4, ::4]]
+        if not sample.size:
+            return 24
+        # Median absolute deviation estimates noise on the paper. High-gain
+        # cameras need stronger evidence before a fluctuation counts as print.
+        deviation = np.median(np.abs(sample - np.median(sample)))
+        return max(24, 4 * 1.4826 * deviation)
+
+    ref_level, obs_level = ink_level(reference), ink_level(observed)
+    scores = []
+    for expected, actual, level, other_level in (
+        (reference, observed, ref_level, obs_level),
+        (observed, reference, obs_level, ref_level),
+    ):
+        strong = expected > level
+        count = np.count_nonzero(strong)
+        strong &= visible
+        seen = np.count_nonzero(strong)
+        if seen < max(40, count * 0.25):
+            return 0.0
+        near = cv2.dilate(actual, np.ones((5, 5), np.uint8)) > other_level * (2 / 3)
+        scores.append(np.count_nonzero(strong & near) / seen)
+    return min(scores)
 
 
 def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None):
@@ -605,9 +913,16 @@ def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None)
         # Most scans from a fixed scanner are already registered: keep the
         # original pixels (no resampling blur) when the printing lines up.
         score = edge_agreement(flat_template, flat_image, tolerance=1)
-        if score >= 0.99:
-            return Alignment(image.convert("RGB"), np.eye(3), score,
-                             f"影像已與空白票樣對齊，印刷框線吻合 {score:.0%}。")
+        if (
+            score >= max(0.99, min_score)
+            and edge_agreement(flat_image, flat_template) >= min_score
+        ):
+            return Alignment(
+                image.convert("RGB"),
+                np.eye(3),
+                score,
+                f"影像已與空白票樣對齊，印刷框線吻合 {score:.0%}。",
+            )
     small_image, si = _scaled(flat_image)
     small_template, st = _scaled(flat_template)
 
@@ -617,9 +932,6 @@ def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None)
     found = _feature_homography(small_image, small_template)
     if found is not None:
         candidates.append(found)
-    if not candidates:
-        return Alignment(None, None, 0.0, "找不到足夠的對應特徵點，無法對齊空白票樣。")
-
     w, h = template.size
     corners = np.float32([(0, 0), (w, 0), (w, h), (0, h)]).reshape(-1, 1, 2)
     best = Alignment(None, None, 0.0, "")
@@ -627,18 +939,82 @@ def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None)
         small = _refine_ecc(small_image, small_template, start)
         matrix = np.diag([1 / si, 1 / si, 1.0]) @ small @ np.diag([st, st, 1.0])
         matrix /= matrix[2, 2]
-        moved = cv2.perspectiveTransform(corners, matrix).reshape(-1, 2) - corners.reshape(-1, 2)
+        moved = cv2.perspectiveTransform(corners, matrix).reshape(
+            -1, 2
+        ) - corners.reshape(-1, 2)
         if image.size == template.size and np.abs(moved).max() < 0.5:
             # Already registered: keep original pixels (no resampling blur).
             aligned, matrix = rgb, np.eye(3)
         else:
-            aligned = cv2.warpPerspective(rgb, matrix, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-                                          borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255))
-        score = edge_agreement(flat_template, flatten_paper(aligned))
+            aligned = cv2.warpPerspective(
+                rgb,
+                matrix,
+                (w, h),
+                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(255, 255, 255),
+            )
+        flat_aligned = flatten_paper(aligned)
+        score = min(
+            edge_agreement(flat_template, flat_aligned),
+            edge_agreement(flat_aligned, flat_template),
+        )
         if score > best.score:
             best = Alignment(Image.fromarray(aligned), matrix, score, "")
         if score >= 0.97:
             break
+    if best.score < max(0.97, min_score) or best.matrix is None:
+        # A warm cast can flag most of the paper as red. Recover geometry from
+        # median-filtered luminance, including printed frame corners on forms
+        # with too little distinct texture for feature matching.
+        def luminance(page):
+            return normalize_lighting(
+                cv2.medianBlur(cv2.cvtColor(page, cv2.COLOR_RGB2GRAY), 3)
+            )
+
+        gray_image, gray_template = luminance(rgb), luminance(ref)
+        small_image, si = _scaled(gray_image)
+        small_template, st = _scaled(gray_template)
+        reference = _print_contrast(gray_template)
+        flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+
+        def verify(matrix):
+            gray = cv2.warpPerspective(
+                gray_image, matrix, (w, h), flags=flags, borderValue=255
+            )
+            coverage = cv2.warpPerspective(
+                np.full(gray_image.shape, 255, np.uint8),
+                matrix,
+                (w, h),
+                flags=flags,
+                borderValue=0,
+            )
+            return _contrast_agreement(
+                reference, _print_contrast(gray), coverage == 255
+            )
+
+        if best.matrix is not None:
+            best = Alignment(best.image, best.matrix, verify(best.matrix), "")
+        for estimate in (_rule_homography, _feature_homography):
+            if best.score >= max(0.97, min_score):
+                break
+            start = estimate(small_image, small_template)
+            if start is None:
+                continue
+            small = _refine_ecc(small_image, small_template, start)
+            matrix = np.diag([1 / si, 1 / si, 1.0]) @ small @ np.diag([st, st, 1.0])
+            projected = cv2.perspectiveTransform(corners, matrix)
+            if (
+                not cv2.isContourConvex(projected)
+                or cv2.contourArea(projected, oriented=True) <= 0
+            ):
+                continue
+            score = verify(matrix)
+            if score > best.score:
+                aligned = cv2.warpPerspective(
+                    rgb, matrix, (w, h), flags=flags, borderValue=(255, 255, 255)
+                )
+                best = Alignment(Image.fromarray(aligned), matrix, score, "")
     if best.matrix is None or best.score < min_score:
         return Alignment(None, best.matrix, best.score,
                          f"對齊後框線只吻合 {best.score:.0%}（需 {min_score:.0%}），可能不是同版選票或影像變形過大。")

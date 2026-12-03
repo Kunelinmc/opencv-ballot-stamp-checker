@@ -8,8 +8,9 @@ import cv2
 import numpy as np
 from PIL import Image, ImageChops, ImageOps, ImageTk
 
-from detect import (PRIVATE_SEALS, Field, align_to_template, find_marks, load_layout,
+from detect import (PRIVATE_SEALS, Field, Reading, align_to_template, find_marks, load_layout,
                     printed_lines_match, read_vote, suggest_columns)
+from photo_quality import capture_issue, load_photo
 from webcam import WebcamDialog
 
 
@@ -19,7 +20,7 @@ TEAL, BOARD = "#007568", "#e4eae9"
 ASSETS = Path(__file__).resolve().parent / "assets"
 SAMPLES = ASSETS / "samples"
 GUIDE = "https://info.cec.gov.tw/vote2026/static/file/fb2c5ff658f6446b84b6b9479dd69da3.pdf"
-COLORS = {"位置初判有效": TEAL, "疑似無效": "#a33629", "需複核": "#855805"}
+COLORS = {"位置初判有效": TEAL, "疑似無效": "#a33629", "需複核": "#855805", "需重拍": "#a33629"}
 
 
 def load_sample_catalog():
@@ -58,6 +59,7 @@ class BallotPanel(tk.Frame):
         self.layout = self.sample_layout
         self.document_name = tk.StringVar(self)
         self.source_image = self.image = self.photo = None
+        self.retake = None
         self.webcam = None
         self.show_annotations = tk.BooleanVar(self, value=False)
         self.pan = None
@@ -141,10 +143,7 @@ class BallotPanel(tk.Frame):
 
     def load(self, path, *, sample=False):
         try:
-            with Image.open(path) as source:
-                image = ImageOps.exif_transpose(source).convert("RGBA")
-                paper = Image.new("RGB", image.size, "white")
-                paper.paste(image, mask=image.getchannel("A"))
+            paper = load_photo(path)
         except (OSError, ValueError, Image.DecompressionBombError) as err:
             messagebox.showerror("無法開啟影像", str(err), parent=self.root)
             return
@@ -265,23 +264,23 @@ class BallotPanel(tk.Frame):
         self.source_image = paper
         self.to_source = np.eye(3)
         self.confirmed = False
-        self.incomplete_scan = False
+        self.retake = None
         layout = self.sample_layout if sample else self.layout
         self.active_layout = None
         if layout is not None and layout.template is not None:
             aligned = align_to_template(paper, layout.template, zones=layout.labels)
             note, warn = aligned.message, not aligned.ok
-            self.incomplete_scan = aligned.incomplete
-            if aligned.ok:
+            self.retake = capture_issue(aligned, layout)
+            if self.retake is None:
                 paper = aligned.image
                 self.active_layout = layout
                 self.to_source = aligned.matrix
                 self.confirmed = sample
-            elif not self.incomplete_scan:
-                note += "\n僅顯示偵測到的欄位與印跡。"
+            else:
+                warn = True
         self.image = paper
         self.pan = None
-        if self.incomplete_scan:
+        if self.retake:
             self.fields = []
         elif self.active_layout is not None:
             self.fields = self.active_layout.fields()
@@ -289,8 +288,14 @@ class BallotPanel(tk.Frame):
             self.fields = [Field("", b) for b in suggest_columns(paper)]
         self.align_note.set(note)
         self.align_label.configure(fg="#a33629" if warn else MUTED)
-        self.apply_reference(self.active_layout.template if self.active_layout is not None else None)
-        self.blank_button.configure(state="disabled" if self.using_blank else "normal")
+        if self.retake:
+            self.marks = []
+            self.using_blank = self.matches_blank = False
+        else:
+            self.apply_reference(self.active_layout.template if self.active_layout is not None else None)
+        manual_blank = not self.using_blank and (self.retake is None or self.retake.code == "對齊失敗")
+        self.blank_button.configure(state="normal" if manual_blank else "disabled")
+        self.webcam_button.configure(text="Webcam 重拍…" if self.retake else "Webcam 拍攝…")
         self.document_name.set(Path(path).name)
         self.fit(redraw=False)
         self.assess()
@@ -320,6 +325,8 @@ class BallotPanel(tk.Frame):
         self.matches_blank = self.using_blank and ImageChops.difference(self.image, blank).getbbox() is None
 
     def choose_blank(self):
+        if self.retake and self.retake.code != "對齊失敗":
+            return
         path = filedialog.askopenfilename(parent=self.root, title="選擇同版、同尺寸且已對齊的完整空白票樣",
             filetypes=[("空白票樣", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp")])
         if not path:
@@ -332,6 +339,12 @@ class BallotPanel(tk.Frame):
             if any(m.kind in ("圈選章", "疑似反印") for m in find_marks(ref)):
                 raise ValueError("參考圖上已偵測到圈印，請改用尚未圈選的空白票樣。")
             self.apply_reference(ref)
+            # A verified, manually registered blank permits inspection of marks.
+            # Candidate attribution still requires the matching layout.
+            if self.retake:
+                self.retake = None
+                self.fields = [Field("", box) for box in suggest_columns(self.image)]
+                self.webcam_button.configure(text="Webcam 拍攝…")
         except (ValueError, OSError, Image.DecompressionBombError) as error:
             messagebox.showerror("無法比對空白票樣", str(error), parent=self.root)
             return
@@ -344,9 +357,12 @@ class BallotPanel(tk.Frame):
 
     def assess(self):
         # The layout proposes names; only confirmed names may own a detected mark.
-        self.result = read_vote(self.marks, self.fields if self.confirmed else [],
-                                matches_blank=self.matches_blank, compared_blank=self.using_blank,
-                                zones=self.active_layout.labels if self.confirmed else None)
+        if self.retake:
+            self.result = Reading("未判讀", self.retake.message, (), (), ())
+        else:
+            self.result = read_vote(self.marks, self.fields if self.confirmed else [],
+                                    matches_blank=self.matches_blank, compared_blank=self.using_blank,
+                                    zones=self.active_layout.labels if self.confirmed else None)
         self.mark_list.delete(0, "end")
         for i, (mark, hits) in enumerate(zip(self.marks, self.result.assignments), 1):
             kind = "官方圈選章圖樣相符" if mark.kind == "圈選章" else mark.kind
@@ -357,10 +373,10 @@ class BallotPanel(tk.Frame):
             hits = sum(field.name in owners for owners in self.result.assignments) if self.confirmed else 0
             count = f"　·　{hits} 處印跡" if hits else ""
             self.listbox.insert("end", f"欄 {i}　{field.name or '未對應名單'}{count}")
-        if self.incomplete_scan:
-            self.state.set("需複核")
-            self.metrics.set("")
-            self.reason.set("請重新掃描，讓每位候選人的完整欄位都入鏡。")
+        if self.retake:
+            self.state.set("需複核" if self.retake.code == "範圍不全" else "需重拍")
+            self.metrics.set("未判讀")
+            self.reason.set(self.retake.message)
         elif self.confirmed:
             self.state.set(self.result.status)
             self.reason.set(self.result.reason)
@@ -387,7 +403,7 @@ class BallotPanel(tk.Frame):
         known = sum(m.kind == "圈選章" for m in self.marks)
         suspect = sum(m.kind in PRIVATE_SEALS for m in self.marks)
         summary = f"圖樣相符 {known}　疑似私章 {suspect}　其餘待查 {len(self.marks)-known-suspect}"
-        self.mark_summary.set(summary + ("　已比對底圖" if self.using_blank else "") +
+        self.mark_summary.set("" if self.retake else summary + ("　已比對底圖" if self.using_blank else "") +
                               ("（顯示前 150 處）" if len(self.marks) > 150 else ""))
         self.status_label.configure(fg=COLORS.get(self.state.get(), MUTED))
         self.render()

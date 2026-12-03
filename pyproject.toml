@@ -15,6 +15,7 @@ dependencies = [
 [tool.hatch.build.targets.wheel]
 only-include = [
     "detect.py",
+    "photo_quality.py",
     "app.py",
     "webcam.py",
     "make_layout.py",

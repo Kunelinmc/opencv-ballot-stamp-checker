@@ -29,6 +29,21 @@ class AlignmentTests(unittest.TestCase):
         self.assertEqual(len(find_marks(cropped, self.layout.template.crop(crop))), 1)
         result = align_to_template(cropped, self.layout.template)
         self.assertFalse(result.ok)
+        self.assertTrue(result.incomplete, result.message)
+
+    def test_low_detail_form_recovers_from_printed_rule_corners(self):
+        grid = np.full((280, 400, 3), 255, np.uint8)
+        for start, end in [((30, 24), (217, 238)), ((236, 31), (368, 152)), ((236, 163), (368, 238))]:
+            cv2.rectangle(grid, start, end, (70, 70, 70), 2)
+        template = Image.fromarray(grid)
+        corners = [(65, 32), (461, 61), (435, 327), (30, 290)]
+        photo, matrix = photograph(template, corners, (510, 368))
+        blurred = cv2.filter2D(np.asarray(photo), -1, np.ones((1, 7), np.float32) / 7)
+        result = align_to_template(Image.fromarray(blurred), template)
+        self.assertTrue(result.ok, result.message)
+        points = np.float32([[[60, 50]], [[320, 230]]])
+        error = cv2.perspectiveTransform(points, result.matrix) - cv2.perspectiveTransform(points, matrix)
+        self.assertLess(np.abs(error).max(), 2)
 
     def test_angled_photo(self):
         quads = (
@@ -53,6 +68,12 @@ class AlignmentTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIsNone(result.image)
         self.assertTrue(result.message)
+
+    def test_dense_unrelated_edges_cannot_validate_a_template(self):
+        width, height = self.layout.size
+        stripes = np.broadcast_to(np.uint8(np.arange(width) % 3 == 0) * 255, (height, width))
+        result = align_to_template(Image.fromarray(stripes), self.layout.template, zones=self.layout.labels)
+        self.assertFalse(result.ok)
 
 
 if __name__ == "__main__":

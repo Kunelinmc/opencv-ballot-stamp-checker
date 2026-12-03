@@ -8,9 +8,10 @@ from collections import Counter
 import json
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageOps
+from PIL import ImageChops, ImageOps
 
 from detect import Field, align_to_template, find_marks, load_layout, printed_lines_match, read_vote, suggest_columns
+from photo_quality import capture_issue, load_photo
 
 
 DATA = Path(__file__).resolve().parent / "assets" / "samples"
@@ -20,8 +21,7 @@ ACCEPTED = "位置初判有效"
 def evaluate(case, columns, layout, auto_columns):
     """回傳 (差異清單, 預期印跡 Counter, 實際印跡 Counter, 實際判讀狀態)。"""
     expected = Counter((m["kind"], tuple(m["columns"])) for m in case["marks"])
-    with Image.open(DATA / case["file"]) as source:
-        image = source.convert("RGB")
+    image = load_photo(DATA / case["file"])
     reference = layout.template
     zones = None
     if auto_columns:
@@ -35,8 +35,9 @@ def evaluate(case, columns, layout, auto_columns):
             reference = None
     else:
         aligned = align_to_template(image, reference, zones=layout.labels)
-        if not aligned.ok:
-            return [aligned.message], expected, Counter(), None
+        issue = capture_issue(aligned, layout)
+        if issue:
+            return [issue.message], expected, Counter(), None
         image = aligned.image
         # 設定檔中的候選人名稱依序換成標註用的代號。
         fields = [Field(name, f.box) for name, f in zip(columns, layout.fields())]

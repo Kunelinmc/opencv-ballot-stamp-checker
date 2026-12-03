@@ -4,8 +4,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
-from detect import Field, classify_shape, find_marks, printed_lines_match, read_vote, suggest_columns
-from tests.helpers import CASES, FIXTURES, NAMES, SAMPLE, SAMPLES, example
+from detect import Field, align_to_template, classify_shape, find_marks, printed_lines_match, read_vote, suggest_columns
+from tests.helpers import CASES, FIXTURES, NAMES, SAMPLE, SAMPLES, example, photograph
 
 
 class BallotTests(unittest.TestCase):
@@ -86,6 +86,53 @@ class BallotTests(unittest.TestCase):
     def test_shadow_is_not_added_ink_when_comparing_with_blank(self):
         with Image.open(SAMPLES / "05.png") as scan:
             self.assertEqual([m.kind for m in find_marks(scan, self.blank)], ["圈選章"])
+
+    def test_camera_color_cast_keeps_a_thin_added_pen_stroke(self):
+        blank = Image.new("RGB", (260, 160), "white")
+        ImageDraw.Draw(blank).rectangle((16, 20, 241, 140), outline="black", width=2)
+        page = blank.copy()
+        ImageDraw.Draw(page).line((77, 54, 114, 68), fill="#242427", width=2)
+        gains = np.linspace(.52, .91, page.width)[None, :, None] * [1.15, .82, .76]
+        noise = np.random.default_rng(504).normal(0, 5, (page.height, page.width, 1))
+        photo = Image.fromarray(np.clip(np.asarray(page) * gains + noise, 0, 255).astype(np.uint8))
+        marks = find_marks(photo, blank)
+        self.assertEqual([mark.kind for mark in marks], ["新增深色筆跡"])
+        x, y, right, bottom = marks[0].box
+        self.assertTrue(x <= 79 and right >= 112 and y <= 56 and bottom >= 66)
+
+    def test_bright_noisy_photograph_of_blank_has_no_marks(self):
+        photo, _ = photograph(self.blank, [(107, 34), (952, 47), (941, 617), (71, 598)], (1050, 680))
+        pixels = np.asarray(photo)
+        y = np.linspace(0, 1, photo.height)[:, None, None]
+        light = (.99 + .03 * y) * [1.045, 1., .945]
+        noise = np.random.default_rng(318).normal(0, 4, pixels.shape)
+        photo = Image.fromarray(np.clip(pixels * light + noise, 0, 255).astype(np.uint8))
+        aligned = align_to_template(photo, self.blank)
+        self.assertTrue(aligned.ok, aligned.message)
+        self.assertEqual(find_marks(aligned.image, self.blank), [])
+
+    def test_blurred_print_on_white_paper_has_no_added_ink(self):
+        blurred = cv2.GaussianBlur(np.asarray(self.blank), (0, 0), 2)
+        self.assertEqual(find_marks(Image.fromarray(blurred), self.blank), [])
+
+    def test_coherent_faint_stamp_in_a_dim_photo(self):
+        pale = Image.blend(self.blank, example(CASES[0]), .22)
+        light = np.linspace(.77, .96, pale.width)[None, :, None]
+        noise = np.random.default_rng(822).normal(0, 1.8, (pale.height, pale.width, 3))
+        photo = Image.fromarray(np.clip(np.asarray(pale) * light + noise, 0, 255).astype(np.uint8))
+        marks = find_marks(photo, self.blank)
+        self.assertEqual([m.kind for m in marks], ["圈選章"])
+        self.assertEqual(read_vote(marks, self.fields, compared_blank=True).names, (NAMES[1],))
+
+    def test_clipped_ink_requires_review_in_a_dim_photo(self):
+        for color in ("#bd2637", "#253072", "#212121"):
+            with self.subTest(color=color):
+                page = example(CASES[0])
+                ImageDraw.Draw(page).line((250, 0, 282, 4), fill=color, width=3)
+                photo = Image.fromarray((np.asarray(page) * .82).astype(np.uint8))
+                marks = find_marks(photo, self.blank)
+                self.assertEqual([m.kind for m in marks], ["影像邊緣", "圈選章"])
+                self.assertEqual(read_vote(marks, self.fields, compared_blank=True).status, "需複核")
 
     def test_printed_red_and_new_black_ink(self):
         ref = self.blank.copy()
