@@ -1,4 +1,3 @@
-import tkinter as tk
 import time
 import unittest
 from queue import Queue
@@ -10,15 +9,16 @@ import numpy as np
 from PIL import Image
 
 from app import BallotPanel
-from tests.helpers import NAMES, SAMPLES
+from tests.helpers import NAMES, SAMPLES, new_test_root, wait_for_ballot
 
 
 class WebcamTests(unittest.TestCase):
     def setUp(self):
-        self.root = tk.Tk()
+        self.root = new_test_root()
         self.root.withdraw()
         self.addCleanup(self.root.destroy)
         self.panel = BallotPanel(self.root)
+        wait_for_ballot(self.panel)
         self.device = Mock()
         self.device.isOpened.return_value = True
         with Image.open(SAMPLES / "02.png") as sample:
@@ -43,6 +43,7 @@ class WebcamTests(unittest.TestCase):
         self.wait_for(lambda: str(dialog.shutter["state"]) == "normal")
         dialog.shutter.invoke()
         self.assertTrue(self.released.wait(2))
+        wait_for_ballot(self.panel)
         np.testing.assert_array_equal(np.asarray(self.panel.source_image),
                                       cv2.cvtColor(self.frame, cv2.COLOR_BGR2RGB))
         self.assertEqual(self.panel.state.get(), "待核對欄位")
@@ -79,6 +80,7 @@ class WebcamTests(unittest.TestCase):
     def test_glare_from_file_and_camera_requests_retake_then_clears(self):
         panel = self.panel
         panel.load(SAMPLES / "02.png")
+        wait_for_ballot(panel)
         panel.confirm()
         expected_reading = panel.result
         panel.show_annotations.set(True)
@@ -86,6 +88,7 @@ class WebcamTests(unittest.TestCase):
         self.assertTrue(panel.canvas.find_withtag("rect"))
         path = SAMPLES / "webcam" / "15.jpg"
         panel.load(path)
+        wait_for_ballot(panel)
         self.assertIn("局部過曝", panel.reason.get())
         self.assertIn("第 3 欄", panel.reason.get())
         reason = panel.reason.get()
@@ -107,6 +110,7 @@ class WebcamTests(unittest.TestCase):
             self.wait_for(lambda: dialog.shutter.instate(["!disabled"]))
             dialog.shutter.invoke()
             self.assertTrue(self.released.wait(2))
+            wait_for_ballot(panel)
             self.assertEqual(panel.state.get(), expected)
             if expected == "需重拍":
                 self.assertEqual(panel.reason.get(), reason)

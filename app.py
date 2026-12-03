@@ -1,4 +1,8 @@
 from pathlib import Path
+from dataclasses import dataclass
+from functools import partial
+from queue import Empty, SimpleQueue
+from threading import Thread
 import json
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
@@ -8,9 +12,9 @@ import cv2
 import numpy as np
 from PIL import Image, ImageChops, ImageOps, ImageTk
 
-from detect import (PRIVATE_SEALS, Field, Reading, align_to_template, find_marks, load_layout,
+from detect import (PRIVATE_SEALS, Field, Layout, Mark, Reading, align_to_template, find_marks, load_layout,
                     printed_lines_match, read_vote, suggest_columns)
-from photo_quality import capture_issue, load_photo
+from photo_quality import Retake, capture_issue, load_photo
 from webcam import WebcamDialog
 
 
@@ -34,6 +38,67 @@ def load_sample_catalog():
                                                  for key in ("file", "scenario")):
             raise ValueError("範例須提供檔名及情境。")
     return cases, SAMPLES / catalog["layout"]
+
+
+@dataclass
+class PreparedBallot:
+    source: Image.Image
+    image: Image.Image
+    matrix: np.ndarray
+    layout: Layout | None
+    fields: list[Field]
+    marks: list[Mark]
+    matches_blank: bool
+    note: str
+    retake: Retake | None
+
+
+def detect_with_reference(image, blank):
+    marks = find_marks(image, blank)
+    matches = blank is not None and ImageChops.difference(image, blank).getbbox() is None
+    return marks, matches
+
+
+def prepare_ballot(source, layout):
+    if not isinstance(source, Image.Image):
+        source = load_photo(source)
+    image, matrix, note = source, np.eye(3), ""
+    blank = layout.template if layout is not None else None
+    if blank is not None:
+        aligned = align_to_template(source, blank, zones=layout.labels)
+        note = aligned.message
+        retake = capture_issue(aligned, layout)
+        if retake:
+            return PreparedBallot(source, source, matrix, None, [], [], False, note, retake)
+        image, matrix = aligned.image, aligned.matrix
+        fields = layout.fields()
+    else:
+        layout = None
+        fields = [Field("", box) for box in suggest_columns(image)]
+    marks, matches = detect_with_reference(image, blank)
+    return PreparedBallot(source, image, matrix, layout, fields, marks, matches, note, None)
+
+
+def compare_blank(path, image, fields):
+    with Image.open(path) as source:
+        blank = ImageOps.exif_transpose(source).convert("RGB")
+    if not printed_lines_match(image, blank):
+        raise ValueError("請使用尺寸相同且印刷框線已對齊的空白票樣。")
+    if any(mark.kind in ("圈選章", "疑似反印") for mark in find_marks(blank)):
+        raise ValueError("參考圖上已偵測到圈印，請改用尚未圈選的空白票樣。")
+    marks, matches = detect_with_reference(image, blank)
+    if fields is None:
+        fields = [Field("", box) for box in suggest_columns(image)]
+    return marks, matches, fields
+
+
+def run_image_job(work, results):
+    # Only the Tk thread owns widgets and completion callbacks.
+    try:
+        result = work()
+    except Exception as error:
+        result = error.with_traceback(None)
+    results.put(result)
 
 
 class BallotPanel(tk.Frame):
@@ -62,6 +127,9 @@ class BallotPanel(tk.Frame):
         self.source_image = self.image = self.photo = None
         self.retake = None
         self.webcam = None
+        self._results = SimpleQueue()
+        self._load_timer = None
+        self._next_job = None
         self.show_annotations = tk.BooleanVar(self, value=False)
         self.pan = None
         self.result = None
@@ -143,12 +211,7 @@ class BallotPanel(tk.Frame):
         self.webcam = WebcamDialog(self, lambda image: self.install_image("Webcam 拍攝", image))
 
     def load(self, path, *, sample=False):
-        try:
-            paper = load_photo(path)
-        except (OSError, ValueError, Image.DecompressionBombError) as err:
-            messagebox.showerror("無法開啟影像", str(err), parent=self.root)
-            return
-        self.install_image(path, paper, sample=sample)
+        self.install_image(path, sample=sample)
 
     def fit(self, redraw=True):
         if self.source_image is None:
@@ -219,6 +282,7 @@ class BallotPanel(tk.Frame):
             self.sample_picker.configure(state="disabled")
         self.sample_picker.bind("<<ComboboxSelected>>", lambda _: self.load_sample())
         self.label(parent, "圈選位置初判", 10, MUTED)
+        self.loading_label = tk.Label(parent, bg=PAPER, fg=TEAL, anchor="w", wraplength=305)
         self.status_label = self.label(parent, self.state, 21, TEXT, bold=True)
         self.label(parent, self.metrics, 13, TEXT, bold=True, wrap=305)
         self.label(parent, self.reason, 10, TEXT, wrap=305, pady=3)
@@ -260,42 +324,73 @@ class BallotPanel(tk.Frame):
         if index >= 0:
             self.load(SAMPLES / self.sample_cases[index]["file"], sample=True)
 
-    def install_image(self, path, paper, *, sample=False):
-        note, warn = "", False
-        self.source_image = paper
-        self.to_source = np.eye(3)
-        self.confirmed = False
-        self.retake = None
+    def install_image(self, path, paper=None, *, sample=False):
         layout = self.sample_layout if sample else self.layout
-        self.active_layout = None
-        if layout is not None and layout.template is not None:
-            aligned = align_to_template(paper, layout.template, zones=layout.labels)
-            note, warn = aligned.message, not aligned.ok
-            self.retake = capture_issue(aligned, layout)
-            if self.retake is None:
-                paper = aligned.image
-                self.active_layout = layout
-                self.to_source = aligned.matrix
-                self.confirmed = sample
-            else:
-                warn = True
-        self.image = paper
-        self.pan = None
-        if self.retake:
-            self.fields = []
-        elif self.active_layout is not None:
-            self.fields = self.active_layout.fields()
+        self._submit_job(f"正在處理 {Path(path).name}…", "無法開啟影像",
+                         partial(prepare_ballot, path if paper is None else paper, layout),
+                         partial(self._show_ballot, path, sample))
+
+    def _submit_job(self, message, error_title, work, apply):
+        self.loading_label.configure(text=message)
+        self.loading_label.pack(fill="x", before=self.status_label)
+        self.confirm_button.configure(state="disabled")
+        self.blank_button.configure(state="disabled")
+        job = work, apply, error_title
+        if self._load_timer is None:
+            self._start_job(*job)
         else:
-            self.fields = [Field("", b) for b in suggest_columns(paper)]
-        self.align_note.set(note)
-        self.align_label.configure(fg="#a33629" if warn else MUTED)
-        if self.retake:
-            self.marks = []
-            self.using_blank = self.matches_blank = False
-        else:
-            self.apply_reference(self.active_layout.template if self.active_layout is not None else None)
-        manual_blank = not self.using_blank and (self.retake is None or self.retake.code == "對齊失敗")
+            # Keep only the newest request while the current OpenCV call finishes.
+            self._next_job = job
+
+    def _start_job(self, work, apply, error_title):
+        Thread(target=run_image_job, args=(work, self._results), daemon=True).start()
+        self._load_timer = self.after(25, self._finish_job, apply, error_title)
+
+    def _finish_job(self, apply, error_title):
+        try:
+            result = self._results.get_nowait()
+        except Empty:
+            self._load_timer = self.after(25, self._finish_job, apply, error_title)
+            return
+        self._load_timer = None
+        if self._next_job:
+            job, self._next_job = self._next_job, None
+            self._start_job(*job)
+            return
+        self.loading_label.pack_forget()
+        self.confirm_button.configure(state="normal")
+        if not isinstance(result, Exception):
+            apply(result)
+        manual_blank = self.image is not None and self.active_layout is None and (
+            self.retake is None or self.retake.code == "對齊失敗")
         self.blank_button.configure(state="normal" if manual_blank else "disabled")
+        if isinstance(result, Exception):
+            messagebox.showerror(error_title, str(result), parent=self.root)
+
+    def destroy(self):
+        if self._load_timer is not None:
+            self.after_cancel(self._load_timer)
+            self._load_timer = None
+        self._next_job = None
+        super().destroy()
+        # Widgets point back to their parents. Release our references on the
+        # Tk thread so cyclic GC in a later image worker cannot finalize Tcl.
+        for name, widget in list(vars(self).items()):
+            if isinstance(widget, tk.BaseWidget) and widget is not self.master and widget is not self.root:
+                setattr(self, name, None)
+
+    def _show_ballot(self, path, sample, ballot):
+        self.source_image, self.image = ballot.source, ballot.image
+        self.to_source = ballot.matrix
+        self.active_layout = ballot.layout
+        self.using_blank = ballot.layout is not None
+        self.confirmed = sample and self.using_blank
+        self.retake = ballot.retake
+        self.fields, self.marks = ballot.fields, ballot.marks
+        self.matches_blank = ballot.matches_blank
+        self.pan = None
+        self.align_note.set(ballot.note)
+        self.align_label.configure(fg="#a33629" if self.retake else MUTED)
         self.webcam_button.configure(text="Webcam 重拍…" if self.retake else "Webcam 拍攝…")
         self.document_name.set(Path(path).name)
         self.fit(redraw=False)
@@ -320,39 +415,26 @@ class BallotPanel(tk.Frame):
             f"共 {len(layout.names)} 位候選人：{'、'.join(layout.names)}。\n"
             "之後開啟的選票會先對齊到這份空白票樣，再依遮罩判斷印跡屬於哪一區。", parent=self.root)
 
-    def apply_reference(self, blank):
-        self.marks = find_marks(self.image, blank)
-        self.using_blank = blank is not None
-        self.matches_blank = self.using_blank and ImageChops.difference(self.image, blank).getbbox() is None
-
     def choose_blank(self):
-        if self.retake and self.retake.code != "對齊失敗":
+        if self._load_timer is not None or self.image is None or (self.retake and self.retake.code != "對齊失敗"):
             return
         path = filedialog.askopenfilename(parent=self.root, title="選擇同版、同尺寸且已對齊的完整空白票樣",
             filetypes=[("空白票樣", "*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp")])
         if not path:
             return
-        try:
-            with Image.open(path) as src:
-                ref = ImageOps.exif_transpose(src).convert("RGB")
-            if not printed_lines_match(self.image, ref):
-                raise ValueError("請使用尺寸相同且印刷框線已對齊的空白票樣。")
-            if any(m.kind in ("圈選章", "疑似反印") for m in find_marks(ref)):
-                raise ValueError("參考圖上已偵測到圈印，請改用尚未圈選的空白票樣。")
-            self.apply_reference(ref)
-            # A verified, manually registered blank permits inspection of marks.
-            # Candidate attribution still requires the matching layout.
-            if self.retake:
-                self.retake = None
-                self.fields = [Field("", box) for box in suggest_columns(self.image)]
-                self.webcam_button.configure(text="Webcam 拍攝…")
-        except (ValueError, OSError, Image.DecompressionBombError) as error:
-            messagebox.showerror("無法比對空白票樣", str(error), parent=self.root)
-            return
+        self._submit_job(f"正在比對 {Path(path).name}…", "無法比對空白票樣",
+                         partial(compare_blank, path, self.image, None if self.retake else self.fields),
+                         self._show_blank_comparison)
+
+    def _show_blank_comparison(self, comparison):
+        self.marks, self.matches_blank, self.fields = comparison
+        self.using_blank = True
+        self.retake = None
+        self.webcam_button.configure(text="Webcam 拍攝…")
         self.assess()
 
     def confirm(self):
-        if self.active_layout is not None:
+        if self._load_timer is None and self.active_layout is not None:
             self.confirmed = True
             self.assess()
 

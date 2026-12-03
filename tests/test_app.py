@@ -4,6 +4,7 @@ import tkinter as tk
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from threading import Event, get_ident
 from unittest.mock import patch
 
 import cv2
@@ -11,12 +12,14 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from app import BallotPanel, main
-from tests.helpers import CASES, LAYOUT, NAMES, SAMPLE, SAMPLES, example, photograph
+from photo_quality import load_photo
+from tests.helpers import (CASES, LAYOUT, NAMES, SAMPLE, SAMPLES, example, new_test_root,
+                           photograph, wait_for_ballot, wait_for_tk)
 
 
 class AppStartupTests(unittest.TestCase):
     def test_unavailable_sample_catalog_still_allows_opening_a_ballot(self):
-        root = tk.Tk()
+        root = new_test_root()
         root.withdraw()
         self.addCleanup(root.destroy)
         self.addCleanup(root.update_idletasks)
@@ -31,13 +34,14 @@ class AppStartupTests(unittest.TestCase):
                 self.assertIn("範例", panel.reason.get())
                 with patch("tkinter.filedialog.askopenfilename", return_value=str(SAMPLE)):
                     panel.open_file()
+                    wait_for_ballot(panel)
                 self.assertEqual(panel.state.get(), "待核對欄位")
                 panel.confirm_button.invoke()
                 self.assertEqual(panel.state.get(), "疑似無效")
                 panel.destroy()
 
     def test_main_window_opens_a_ballot_with_ctrl_o(self):
-        root = tk.Tk()
+        root = new_test_root()
         root.attributes("-alpha", 0)
         self.addCleanup(root.destroy)
         with patch.object(tk, "Tk", return_value=root), patch.object(root, "mainloop"):
@@ -50,17 +54,129 @@ class AppStartupTests(unittest.TestCase):
         ballot.canvas.focus_force()
         with patch("tkinter.filedialog.askopenfilename", return_value=str(SAMPLE)):
             ballot.canvas.event_generate("<Control-o>")
+            wait_for_ballot(ballot)
         self.assertEqual(ballot.document_name.get(), SAMPLE.name)
         self.assertEqual(ballot.state.get(), "待核對欄位")
 
 
 class BallotPanelTests(unittest.TestCase):
     def setUp(self):
-        root = tk.Tk()
+        root = new_test_root()
         root.withdraw()
         self.addCleanup(root.destroy)
         self.addCleanup(root.update_idletasks)
         self.window = BallotPanel(root)
+        wait_for_ballot(self.window)
+
+    def test_open_file_keeps_tk_responsive_during_recognition(self):
+        panel = self.window
+        ui_thread = get_ident()
+        threads = []
+        started, release, responded = Event(), Event(), Event()
+
+        def slow_find_marks(image, blank):
+            threads.append(get_ident())
+            started.set()
+            if release.wait(4):
+                responded.set()
+            return []
+
+        with patch("app.filedialog.askopenfilename", return_value=str(SAMPLE)), \
+             patch("app.find_marks", side_effect=slow_find_marks):
+            panel.open_file()
+            wait_for_tk(panel, started.is_set)
+            try:
+                self.assertNotIn(ui_thread, threads)
+                panel.after_idle(release.set)
+                wait_for_tk(panel, release.is_set)
+                wait_for_ballot(panel)
+            finally:
+                release.set()
+        self.assertEqual(panel.state.get(), "待核對欄位")
+        self.assertTrue(responded.is_set())
+        self.assertEqual(panel.document_name.get(), SAMPLE.name)
+
+    def test_newest_selection_supersedes_failed_and_queued_loads(self):
+        panel = self.window
+        previous = panel.source_image
+        started, release = Event(), Event()
+        loaded = []
+
+        def load_in_order(path):
+            loaded.append(path.name)
+            if path.name == "first.jpg":
+                started.set()
+                release.wait(5)
+                raise OSError("old request failed")
+            return load_photo(path)
+
+        with patch("app.load_photo", side_effect=load_in_order), patch("app.messagebox.showerror") as error:
+            panel.load(Path("first.jpg"))
+            try:
+                wait_for_tk(panel, started.is_set)
+                panel.load(Path("skipped.jpg"))
+                panel.load(SAMPLES / "02.png")
+                self.assertIs(panel.source_image, previous)
+                self.assertEqual(panel.confirm_button["state"], "disabled")
+            finally:
+                release.set()
+            wait_for_ballot(panel)
+        error.assert_not_called()
+        self.assertEqual(loaded, ["first.jpg", "02.png"])
+        panel.confirm_button.invoke()
+        self.assertEqual(panel.result.names, (NAMES[1],))
+
+    def test_failed_load_preserves_the_displayed_ballot_and_allows_retry(self):
+        panel = self.window
+        panel.load(SAMPLES / "02.png")
+        wait_for_ballot(panel)
+        previous = panel.source_image
+        with tempfile.TemporaryDirectory() as folder, patch("app.messagebox.showerror") as error:
+            panel.load(Path(folder) / "missing.jpg")
+            wait_for_ballot(panel)
+        error.assert_called_once()
+        self.assertIs(panel.source_image, previous)
+        self.assertEqual(panel.document_name.get(), "02.png")
+        panel.confirm_button.invoke()
+        self.assertEqual(panel.result.names, (NAMES[1],))
+        panel.load(SAMPLE)
+        wait_for_ballot(panel)
+        self.assertEqual(panel.document_name.get(), SAMPLE.name)
+
+    def test_destroy_with_recognition_in_flight_discards_callbacks(self):
+        panel = self.window
+        started, release, finished = Event(), Event(), Event()
+
+        def slow_decode(path):
+            started.set()
+            release.wait(5)
+            finished.set()
+            raise OSError("after close")
+
+        with patch("app.load_photo", side_effect=slow_decode), patch("app.messagebox.showerror") as error:
+            panel.load(Path("closing.jpg"))
+            try:
+                wait_for_tk(panel, started.is_set)
+                panel.load(SAMPLE)
+                panel.destroy()
+            finally:
+                release.set()
+            self.assertTrue(finished.wait(2))
+            panel.root.update()
+        error.assert_not_called()
+
+    def test_manual_blank_comparison_preserves_unconfirmed_ownership(self):
+        panel = self.window
+        panel.layout = None
+        panel.load(SAMPLES / "01.png")
+        wait_for_ballot(panel)
+        with patch("app.filedialog.askopenfilename", return_value=str(SAMPLE)):
+            panel.blank_button.invoke()
+            wait_for_ballot(panel)
+        self.assertTrue(panel.using_blank)
+        self.assertFalse(panel.matches_blank)
+        self.assertEqual([mark.kind for mark in panel.marks], ["圈選章"])
+        self.assertEqual(panel.result.names, ())
 
     def test_sample_picker_recognizes_each_baseline_image(self):
         manifest = json.loads((SAMPLES / "cases.json").read_text(encoding="utf-8"))
@@ -73,6 +189,7 @@ class BallotPanelTests(unittest.TestCase):
             with self.subTest(file=case["file"]):
                 picker.current(index)
                 picker.event_generate("<<ComboboxSelected>>")
+                wait_for_ballot(self.window)
                 self.assertIn(case["scenario"], picker.get())
                 self.assertEqual(self.window.document_name.get(), case["file"])
                 self.assertTrue(self.window.using_blank)
@@ -103,6 +220,7 @@ class BallotPanelTests(unittest.TestCase):
                 self.assertIn(case["scenario"], picker["values"][index])
                 picker.current(index)
                 picker.event_generate("<<ComboboxSelected>>")
+                wait_for_ballot(self.window)
                 self.assertEqual(self.window.document_name.get(), Path(case["file"]).name)
                 with Image.open(SAMPLES / case["file"]) as source:
                     self.assertTrue(np.array_equal(self.window.source_image, source.convert("RGB")))
@@ -126,10 +244,12 @@ class BallotPanelTests(unittest.TestCase):
             with self.subTest(index=index):
                 panel.sample_picker.current(index)
                 panel.sample_picker.event_generate("<<ComboboxSelected>>")
+                wait_for_ballot(panel)
                 sample_result = panel.result
                 self.assertEqual(sample_result.status, "疑似無效")
                 with patch("tkinter.filedialog.askopenfilename", return_value=str(SAMPLES / panel.document_name.get())):
                     panel.open_file()
+                    wait_for_ballot(panel)
                 self.assertEqual(panel.state.get(), "待核對欄位")
                 panel.confirm_button.invoke()
                 self.assertEqual(panel.result, sample_result)
@@ -141,6 +261,7 @@ class BallotPanelTests(unittest.TestCase):
         labels[100:115, 100:115] = 1
         panel.layout = replace(panel.layout, labels=labels)
         panel.load(SAMPLES / "01.png")
+        wait_for_ballot(panel)
         panel.confirm_button.invoke()
         self.assertEqual(panel.result.assignments, ((),))
         panel.scale, panel.ox, panel.oy = 1, 0, 0
@@ -157,6 +278,7 @@ class BallotPanelTests(unittest.TestCase):
         photo, matrix = photograph(example(CASES[0]),
             [(160, 130), (1390, 205), (1340, 990), (95, 900)], (1500, 1050))
         panel.install_image(Path("angled.jpg"), photo)
+        wait_for_ballot(panel)
         panel.scale, panel.ox, panel.oy = 0.7, -20, 15
         panel.mark_list.selection_set(0)
         with patch.object(panel.canvas, "winfo_width", return_value=1000), \
@@ -179,6 +301,7 @@ class BallotPanelTests(unittest.TestCase):
         panel = self.window
         self.assertFalse(panel.confirm_button.winfo_manager())
         panel.load(SAMPLE)
+        wait_for_ballot(panel)
         for event in ("<ButtonPress-1>", "<B1-Motion>", "<ButtonRelease-1>"):
             self.assertFalse(panel.canvas.bind(event))
         self.assertTrue(panel.confirm_button.winfo_manager())
@@ -193,6 +316,7 @@ class BallotPanelTests(unittest.TestCase):
         page.paste(first_name, second)
         page.paste(second_name, first)
         self.window.install_image(Path("swapped.png"), page)
+        wait_for_ballot(self.window)
         self.assertEqual(self.window.state.get(), "待核對欄位")
         self.assertEqual(self.window.metrics.get(), "")
         self.assertIsNotNone(self.window.active_layout)
@@ -213,15 +337,18 @@ class BallotPanelTests(unittest.TestCase):
                  patch("tkinter.messagebox.showinfo"):
                 self.window.choose_layout()
         self.window.install_image(Path("swapped.png"), page)
+        wait_for_ballot(self.window)
         self.window.confirm_button.invoke()
         self.assertEqual(self.window.state.get(), "位置初判有效")
         self.assertEqual(self.window.result.names, (NAMES[0],))
         self.window.install_image(Path("next.png"), page)
+        wait_for_ballot(self.window)
         self.assertEqual(self.window.state.get(), "待核對欄位")
 
     def test_unmatched_layout_requires_review(self):
         self.window.layout = None
         self.window.install_image(Path("scan.png"), example(CASES[0]))
+        wait_for_ballot(self.window)
         self.assertEqual(self.window.state.get(), "需複核")
         self.assertFalse(self.window.confirm_button.winfo_manager())
         self.assertEqual(self.window.result.names, ())
@@ -229,10 +356,12 @@ class BallotPanelTests(unittest.TestCase):
     def test_missing_candidate_area_requires_rescan_but_trimmed_margin_can_be_confirmed(self):
         page = example(CASES[0])
         self.window.install_image(Path("cropped.png"), page.crop((550, 0, *page.size)))
+        wait_for_ballot(self.window)
         self.assertEqual(self.window.state.get(), "需複核")
         self.window.confirm_button.invoke()
         self.assertEqual(self.window.state.get(), "需複核")
         self.window.install_image(Path("margin.png"), page.crop((40, 0, *page.size)))
+        wait_for_ballot(self.window)
         self.assertIsNotNone(self.window.active_layout)
         self.window.confirm_button.invoke()
         self.assertEqual(self.window.state.get(), "位置初判有效")

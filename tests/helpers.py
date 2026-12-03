@@ -1,4 +1,6 @@
+import gc
 from pathlib import Path
+from time import monotonic, sleep
 
 import cv2
 import numpy as np
@@ -15,6 +17,27 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 NAMES = ("1 林甲辰", "2 陳乙安", "3 吳丙禾")
 CASES = ("單人單印", "同一人兩印", "兩人各一印", "跨越分隔線", "疑似折疊反印", "完全空白",
          "只有姓名私章", "圈選章加蓋私章")
+
+
+def new_test_root():
+    # Dialog mocks retain parent windows in call history. Collect the previous
+    # test's destroyed interpreter on the Tk thread before starting another.
+    gc.collect()
+    import tkinter as tk
+    return tk.Tk()
+
+
+def wait_for_tk(widget, condition, timeout=20):
+    deadline = monotonic() + timeout
+    while not condition():
+        if monotonic() >= deadline:
+            raise AssertionError("Timed out waiting for the Tk event loop")
+        widget.update()
+        sleep(0.005)
+
+
+def wait_for_ballot(panel):
+    wait_for_tk(panel, lambda: not panel.loading_label.winfo_manager())
 
 
 def example(case):
