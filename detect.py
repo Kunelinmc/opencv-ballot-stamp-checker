@@ -718,6 +718,7 @@ class Alignment:
     score: float  # share of printed template edges found in the result
     message: str
     incomplete: bool = False  # part of the required area lies outside the scan
+    offsets: np.ndarray | None = field(default=None, repr=False, compare=False)
 
     @property
     def ok(self):
@@ -1005,6 +1006,86 @@ def _inside_camera(matrix, template_size, image_size):
             and np.all(projected >= 1) and np.all(projected <= np.array(image_size) - 2))
 
 
+_MESH_STEP = 16  # template pixels between displacement samples
+
+
+def project_points(points, matrix, offsets=None):
+    """Map a grid of template coordinates into the original camera image."""
+    if offsets is not None:
+        points = np.asarray(points, np.float32)
+        points = points + cv2.remap(offsets, points / _MESH_STEP, None, cv2.INTER_LINEAR,
+                                    borderMode=cv2.BORDER_REPLICATE)
+    return cv2.perspectiveTransform(points, matrix)
+
+
+def _print_distance(gray):
+    # A narrow band around each printed stroke gives thin rules a gradient
+    # on both sides, even when the photographed rule is several pixels away.
+    paper = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)[1]
+    distance = cv2.distanceTransform(paper, cv2.DIST_L2, 5)
+    return (np.minimum(distance, 6) * (255 / 6)).astype(np.uint8)
+
+
+def _refine_paper_warp(rgb, template, planar, zones, min_score):
+    h, w = template.shape[:2]
+    if min(h, w) < 64:
+        return planar
+    flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+    page = cv2.warpPerspective(rgb, planar.matrix, (w, h), flags=flags, borderValue=(255, 255, 255))
+    # A color template may have been printed in grayscale. Keep its portrait
+    # detail in both versions; suppress added red ink elsewhere on the page.
+    printed_red = cv2.dilate(red_ink(template)[0], np.ones((11, 11), np.uint8))
+
+    def neutral_print(image):
+        gray = _luminance(image)
+        gray[(red_ink(image)[0] != 0) & (printed_red == 0)] = 255
+        return gray
+
+    reference = _luminance(template)
+    solver = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    solver.setFinestScale(1)
+    print_band = _print_distance(reference)
+    flow = solver.calc(print_band, _print_distance(neutral_print(page)), None)
+    # Unprinted interiors have no motion evidence. Interpolate their geometry
+    # from the surrounding print so the shape of an added seal is preserved.
+    support = (print_band < 255).astype(np.float32)
+
+    def mesh_average(values):
+        return cv2.GaussianBlur(values, (0, 0), _MESH_STEP)[::_MESH_STEP, ::_MESH_STEP]
+
+    weights = mesh_average(support)
+    missing = (weights < .08).astype(np.uint8)
+    if missing.all():
+        return planar
+    offsets = mesh_average(flow * support[..., None]) / np.maximum(weights[..., None], .01)
+    offsets = cv2.merge([cv2.inpaint(axis, missing, 3, cv2.INPAINT_NS) for axis in cv2.split(offsets)])
+    if not np.isfinite(offsets).all() or np.abs(offsets).max() > .05 * min(h, w):
+        return planar
+
+    # Check the Jacobian at all four corners of every bilinear mesh cell.
+    # Reject folds or severe pinching that could hide a stroke.
+    dx = np.diff(offsets, axis=1) / _MESH_STEP + (1, 0)
+    dy = np.diff(offsets, axis=0) / _MESH_STEP + (0, 1)
+    for horizontal in (dx[:-1], dx[1:]):
+        for vertical in (dy[:, :-1], dy[:, 1:]):
+            area = horizontal[..., 0] * vertical[..., 1] - horizontal[..., 1] * vertical[..., 0]
+            if area.min() < .12 or area.max() > 3:
+                return planar
+
+    y, x = np.indices((h, w), dtype=np.float32)
+    camera = project_points(np.dstack((x, y)), planar.matrix, offsets)
+    visible = ((camera[..., 0] >= 0) & (camera[..., 0] <= rgb.shape[1] - 1)
+               & (camera[..., 1] >= 0) & (camera[..., 1] <= rgb.shape[0] - 1))
+    if not np.all(visible if zones is None else visible[zones != 0]):
+        return planar
+    corrected = cv2.remap(rgb, camera, None, cv2.INTER_LINEAR, borderValue=(255, 255, 255))
+    score = _contrast_agreement(_print_contrast(reference), _print_contrast(neutral_print(corrected)), visible)
+    if score < max(.97, min_score, planar.score + .02):
+        return planar
+    return Alignment(Image.fromarray(corrected), planar.matrix, score,
+                     f"已依局部印刷框線校正，框線吻合 {score:.0%}。", offsets=offsets)
+
+
 def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None):
     """Warp a scanned ballot into the template's pixel grid.
 
@@ -1052,13 +1133,16 @@ def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None)
         return refined
 
     result = _align_once(rgb, flat, luminance_plane, min_score, zones, sample)
-    if not used_sampling:
-        return result
-    if (result.ok and result.score >= min(1.0, min_score + .01)
-            and _inside_camera(result.matrix, template.size, image.size)):
-        return result
-    # Recheck uncertain sampled fits from the original seeds.
-    return _align_once(rgb, flat, luminance_plane, min_score, zones, None)
+    if used_sampling and not (result.ok and result.score >= min(1.0, min_score + .01)
+                              and _inside_camera(result.matrix, template.size, image.size)):
+        # Recheck uncertain sampled fits from the original seeds.
+        result = _align_once(rgb, flat, luminance_plane, min_score, zones, None)
+    # Only refine an identifiable, imperfect planar fit. Clipped photographs
+    # and unrelated forms must not acquire a new candidate area by warping.
+    if result.matrix is not None and not result.incomplete and .75 <= result.score < .97:
+        reference = np.frombuffer(pixels, np.uint8).reshape(template.height, template.width, 3)
+        return _refine_paper_warp(rgb, reference, result, zones, min_score)
+    return result
 
 
 def _align_once(rgb, flat, luminance_plane, min_score, zones, sample_ecc):

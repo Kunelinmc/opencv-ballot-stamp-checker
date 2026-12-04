@@ -81,7 +81,10 @@ def capture_issue(alignment: Alignment, layout: Layout) -> Retake | None:
 
     paper_count = window_sum(paper)
     ink_count = window_sum(printed)
-    saturated = window_sum(paper & (brightness >= .99 * white)) >= .84 * paper_count
+    # A small contrast loss is meaningful only on a clipped plateau. Smooth
+    # white stock can be close to the white point without piling up there.
+    saturated = ((window_sum(paper & (brightness >= .99 * white)) >= .84 * paper_count)
+                 & (window_sum(paper & (gray >= white)) >= .5 * paper_count))
     bright = window_sum(paper & (brightness >= .94 * white)) >= .84 * paper_count
     supported = (layout.labels != 0) & (paper_count > .45 * side**2) & (ink_count > .01 * side**2)
     if not np.any(supported & bright):
@@ -97,7 +100,12 @@ def capture_issue(alignment: Alignment, layout: Layout) -> Retake | None:
     loss = typical - contrast
     # Sensor noise can dither the clipped plateau. Require stronger print loss there.
     # Absolute contrast also catches a flare covering most of the comparison rules.
-    erased = bright & (contrast < np.maximum(.18, .30 * typical))
+    # A curved rule may sit a few pixels away from its template position.
+    # Look for surviving nearby ink before declaring a bright rule erased.
+    nearby = cv2.erode(gray, np.ones((7, 7), np.uint8))
+    nearby_level = window_sum(nearby * printed) / np.maximum(1, ink_count)
+    nearby_contrast = 1 - nearby_level / np.maximum(1, paper_level)
+    erased = bright & (nearby_contrast < np.maximum(.18, .30 * typical))
     affected = supported & ((saturated & (loss >= .10)) | erased)
     if not affected.any():
         return _glare_between_rules(brightness, white, paper, layout.labels, side)

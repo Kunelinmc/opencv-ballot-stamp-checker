@@ -8,12 +8,11 @@ import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 import webbrowser
 
-import cv2
 import numpy as np
 from PIL import Image, ImageChops, ImageOps, ImageTk
 
 from detect import (PRIVATE_SEALS, Field, Layout, Mark, Reading, align_to_template, find_marks, load_layout,
-                    printed_lines_match, read_vote, suggest_columns)
+                    printed_lines_match, project_points, read_vote, suggest_columns)
 from photo_quality import Retake, capture_issue, load_photo
 from webcam import WebcamDialog
 
@@ -51,6 +50,7 @@ class PreparedBallot:
     matches_blank: bool
     note: str
     retake: Retake | None
+    offsets: np.ndarray | None = None
 
 
 def detect_with_reference(image, blank):
@@ -62,7 +62,7 @@ def detect_with_reference(image, blank):
 def prepare_ballot(source, layout):
     if not isinstance(source, Image.Image):
         source = load_photo(source)
-    image, matrix, note = source, np.eye(3), ""
+    image, matrix, offsets, note = source, np.eye(3), None, ""
     blank = layout.template if layout is not None else None
     if blank is not None:
         aligned = align_to_template(source, blank, zones=layout.labels)
@@ -70,13 +70,13 @@ def prepare_ballot(source, layout):
         retake = capture_issue(aligned, layout)
         if retake:
             return PreparedBallot(source, source, matrix, None, [], [], False, note, retake)
-        image, matrix = aligned.image, aligned.matrix
+        image, matrix, offsets = aligned.image, aligned.matrix, aligned.offsets
         fields = layout.fields()
     else:
         layout = None
         fields = [Field("", box) for box in suggest_columns(image)]
     marks, matches = detect_with_reference(image, blank)
-    return PreparedBallot(source, image, matrix, layout, fields, marks, matches, note, None)
+    return PreparedBallot(source, image, matrix, layout, fields, marks, matches, note, None, offsets)
 
 
 def compare_blank(path, image, fields):
@@ -238,13 +238,20 @@ class BallotPanel(tk.Frame):
         if self.show_annotations.get():
             self.draw_annotations()
 
-    def canvas_points(self, points):
-        source = cv2.perspectiveTransform(np.float64([points]), self.to_source)[0]
+    def canvas_points(self, points, *, outline=False):
+        points = np.asarray(points, np.float64)
+        if outline and self.offsets is not None:
+            # A long straight template edge can follow a curved line in the photo.
+            edges = np.roll(points, -1, axis=0) - points
+            pieces = np.maximum(1, np.ceil(np.linalg.norm(edges, axis=1) / 8)).astype(int)
+            points = np.concatenate([start + edge * (np.arange(n) / n)[:, None]
+                                     for start, edge, n in zip(points, edges, pieces)])
+        source = project_points(points[None], self.to_source, self.offsets)[0]
         return source * self.scale + (self.ox, self.oy)
 
     def draw_rect(self, rect, color, dashed=False):
         x0, y0, x1, y1 = rect
-        corners = self.canvas_points([(x0, y0), (x1 + 1, y0), (x1 + 1, y1 + 1), (x0, y1 + 1)])
+        corners = self.canvas_points([(x0, y0), (x1 + 1, y0), (x1 + 1, y1 + 1), (x0, y1 + 1)], outline=True)
         self.canvas.create_polygon(*corners.ravel(), fill="", outline=color, width=2,
                                    dash=(6, 4) if dashed else (), tags="rect")
         return corners[0]
@@ -381,7 +388,7 @@ class BallotPanel(tk.Frame):
 
     def _show_ballot(self, path, sample, ballot):
         self.source_image, self.image = ballot.source, ballot.image
-        self.to_source = ballot.matrix
+        self.to_source, self.offsets = ballot.matrix, ballot.offsets
         self.active_layout = ballot.layout
         self.using_blank = ballot.layout is not None
         self.confirmed = sample and self.using_blank
@@ -512,7 +519,7 @@ class BallotPanel(tk.Frame):
                         x, y = points[0]
                         anchor = self.draw_rect((x, y, x, y), "#607782", dashed=True)
                     else:
-                        boundary = self.canvas_points(points + 0.5)
+                        boundary = self.canvas_points(points + 0.5, outline=True)
                         anchor = boundary[0]
                         self.canvas.create_line(*boundary.ravel(), *anchor, fill="#607782", width=2, dash=(6, 4))
                     if outer:
