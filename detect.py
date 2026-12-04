@@ -787,11 +787,31 @@ def _scaled(gray, limit=1600):
     return gray, s
 
 
+def _luminance(rgb):
+    return normalize_lighting(cv2.medianBlur(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), 3))
+
+
+@lru_cache(maxsize=2)
+def _template_plane(size, pixels, *, luminance=False):
+    # Key by content because callers can edit a PIL template in place.
+    width, height = size
+    rgb = np.frombuffer(pixels, np.uint8).reshape(height, width, 3)
+    return _luminance(rgb) if luminance else flatten_paper(rgb)
+
+
+def _orb_features(gray):
+    return cv2.ORB_create(6000).detectAndCompute(gray, None)
+
+
+@lru_cache(maxsize=2)
+def _template_features(shape, pixels):
+    return _orb_features(np.frombuffer(pixels, np.uint8).reshape(shape))
+
+
 def _feature_homography(small_image, small_template):
     """Template -> image homography from ORB matches, or None."""
-    orb = cv2.ORB_create(6000)
-    k1, d1 = orb.detectAndCompute(small_template, None)
-    k2, d2 = orb.detectAndCompute(small_image, None)
+    k1, d1 = _template_features(small_template.shape, small_template.tobytes())
+    k2, d2 = _orb_features(small_image)
     if d1 is None or d2 is None or len(k1) < 12 or len(k2) < 12:
         return None
     pairs = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(d1, d2, k=2)
@@ -806,13 +826,58 @@ def _feature_homography(small_image, small_template):
     return matrix
 
 
-def _refine_ecc(small_image, small_template, matrix):
+def _sampled_ecc(scene, template, matrix, criteria):
+    # Filter before sampling. (x, y) on this grid is exactly (2x, 2y) on the
+    # template, even for odd dimensions. The camera grid keeps its original scale.
+    sampled = cv2.GaussianBlur(template, (5, 5), 0)[::2, ::2].copy()
+    smooth_scene = cv2.GaussianBlur(scene, (5, 5), 0)
+    start = (matrix @ np.diag([2., 2., 1.])).astype(np.float32)
+    _, coarse = cv2.findTransformECC(
+        sampled, smooth_scene, start, cv2.MOTION_HOMOGRAPHY, criteria, None, 1
+    )
+    estimate = coarse @ np.diag([.5, .5, 1.])
+    _, refined = cv2.findTransformECC(
+        template, scene, estimate.astype(np.float32), cv2.MOTION_HOMOGRAPHY,
+        (criteria[0], 2, criteria[2]), None, 5
+    )
+    # Check the correction across the sheet: a small translation at its centre
+    # can still move a distant candidate column by several camera pixels.
+    h, w = template.shape
+    corners = np.float32([[(0, 0), (w-1, 0), (w-1, h-1), (0, h-1)]])
+    before = cv2.perspectiveTransform(corners, estimate)
+    after = cv2.perspectiveTransform(corners, refined)
+    if np.isfinite(refined).all() and np.max(np.linalg.norm(after - before, axis=-1)) < .5:
+        return refined.astype(np.float64)
+    return None
+
+
+def _seed_correlation(scene, template, matrix):
+    # A well-matched seed normally converges in just a few dense iterations.
+    sample = template[::8, ::8]
+    observed = cv2.warpPerspective(
+        scene, matrix @ np.diag([8., 8., 1.]), sample.shape[::-1],
+        flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=255,
+    )
+    return cv2.computeECC(sample, observed)
+
+
+def _refine_ecc(small_image, small_template, matrix, sample_ecc=_sampled_ecc):
     criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 50, 1e-5)
-    t = cv2.GaussianBlur(small_template, (5, 5), 0).astype(np.float32)
-    i = cv2.GaussianBlur(small_image, (5, 5), 0).astype(np.float32)
+    template = cv2.GaussianBlur(small_template, (5, 5), 0).astype(np.float32)
+    scene = cv2.GaussianBlur(small_image, (5, 5), 0).astype(np.float32)
+    # Keep at least 128 samples per template axis. Correlation selects a solver
+    # only; the full-resolution print and coverage tests decide acceptance.
+    if (sample_ecc is not None and min(template.shape) >= 256
+            and _seed_correlation(small_image, small_template, matrix) < .90):
+        try:
+            refined = sample_ecc(scene, template, matrix, criteria)
+        except cv2.error:
+            refined = None
+        if refined is not None:
+            return refined
     try:
         _, refined = cv2.findTransformECC(
-            t, i, matrix.astype(np.float32), cv2.MOTION_HOMOGRAPHY, criteria, None, 5
+            template, scene, matrix.astype(np.float32), cv2.MOTION_HOMOGRAPHY, criteria, None, 5
         )
     except cv2.error:
         return matrix
@@ -907,6 +972,39 @@ def _contrast_agreement(reference, observed, visible):
     return min(scores)
 
 
+class _RegistrationPlane:
+    """One preprocessed image pair and its starting estimates for both ECC passes."""
+
+    def __init__(self, image, template):
+        self.image, self.template = image, template
+        self.small_image, self.image_scale = _scaled(image)
+        self.small_template, self.template_scale = _scaled(template)
+        self._seeds = {}
+
+    def seed(self, estimate):
+        if estimate not in self._seeds:
+            self._seeds[estimate] = estimate(self.small_image, self.small_template)
+        return self._seeds[estimate]
+
+    def refine(self, start, sample_ecc):
+        small = _refine_ecc(self.small_image, self.small_template, start, sample_ecc)
+        to_image = np.diag([1 / self.image_scale, 1 / self.image_scale, 1.0])
+        to_small = np.diag([self.template_scale, self.template_scale, 1.0])
+        return to_image @ small @ to_small
+
+    @cached_property
+    def print_contrast(self):
+        return _print_contrast(self.template)
+
+
+def _inside_camera(matrix, template_size, image_size):
+    w, h = template_size
+    corners = np.float32([[(0, 0), (w-1, 0), (w-1, h-1), (0, h-1)]])
+    projected = cv2.perspectiveTransform(corners, matrix)
+    return (cv2.isContourConvex(projected) and cv2.contourArea(projected, oriented=True) > 0
+            and np.all(projected >= 1) and np.all(projected <= np.array(image_size) - 2))
+
+
 def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None):
     """Warp a scanned ballot into the template's pixel grid.
 
@@ -916,10 +1014,11 @@ def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None)
     scan must cover every nonzero zone pixel (the whole template if omitted).
     """
     rgb = np.asarray(image.convert("RGB"))
-    ref = np.asarray(template.convert("RGB"))
-    if zones is not None and zones.shape != ref.shape[:2]:
+    if zones is not None and zones.shape != (template.height, template.width):
         raise ValueError("分區遮罩與空白票樣的像素尺寸須相同。")
-    flat_image, flat_template = flatten_paper(rgb), flatten_paper(ref)
+    pixels = (template if template.mode == "RGB" else template.convert("RGB")).tobytes()
+    flat_image = flatten_paper(rgb)
+    flat_template = _template_plane(template.size, pixels)
     if image.size == template.size:
         # Most scans from a fixed scanner are already registered: keep the
         # original pixels (no resampling blur) when the printing lines up.
@@ -934,26 +1033,52 @@ def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None)
                 score,
                 f"影像已與空白票樣對齊，印刷框線吻合 {score:.0%}。",
             )
-    small_image, si = _scaled(flat_image)
-    small_template, st = _scaled(flat_template)
+    flat = _RegistrationPlane(flat_image, flat_template)
 
+    @lru_cache(maxsize=1)
+    def luminance_plane():
+        return _RegistrationPlane(_luminance(rgb), _template_plane(template.size, pixels, luminance=True))
+
+    used_sampling = False
+
+    def sample(scene, reference, matrix, criteria):
+        nonlocal used_sampling
+        # Use dense ECC directly when the seed already puts the page at the frame edge.
+        if not _inside_camera(matrix, reference.shape[::-1], scene.shape[::-1]):
+            return None
+        refined = _sampled_ecc(scene, reference, matrix, criteria)
+        if refined is not None:
+            used_sampling = True
+        return refined
+
+    result = _align_once(rgb, flat, luminance_plane, min_score, zones, sample)
+    if not used_sampling:
+        return result
+    if (result.ok and result.score >= min(1.0, min_score + .01)
+            and _inside_camera(result.matrix, template.size, image.size)):
+        return result
+    # Recheck uncertain sampled fits from the original seeds.
+    return _align_once(rgb, flat, luminance_plane, min_score, zones, None)
+
+
+def _align_once(rgb, flat, luminance_plane, min_score, zones, sample_ecc):
+    h, w = flat.template.shape
+    same_size = rgb.shape[:2] == (h, w)
     candidates = []
-    if image.size == template.size:
-        candidates.append(np.diag([si / st, si / st, 1.0]))
-    found = _feature_homography(small_image, small_template)
+    if same_size:
+        candidates.append(np.eye(3))
+    found = flat.seed(_feature_homography)
     if found is not None:
         candidates.append(found)
-    w, h = template.size
     corners = np.float32([(0, 0), (w, 0), (w, h), (0, h)]).reshape(-1, 1, 2)
     best = Alignment(None, None, 0.0, "")
     for start in candidates:
-        small = _refine_ecc(small_image, small_template, start)
-        matrix = np.diag([1 / si, 1 / si, 1.0]) @ small @ np.diag([st, st, 1.0])
+        matrix = flat.refine(start, sample_ecc)
         matrix /= matrix[2, 2]
         moved = cv2.perspectiveTransform(corners, matrix).reshape(
             -1, 2
         ) - corners.reshape(-1, 2)
-        if image.size == template.size and np.abs(moved).max() < 0.5:
+        if same_size and np.abs(moved).max() < 0.5:
             # Already registered: keep original pixels (no resampling blur).
             aligned, matrix = rgb, np.eye(3)
         else:
@@ -967,8 +1092,8 @@ def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None)
             )
         flat_aligned = flatten_paper(aligned)
         score = min(
-            edge_agreement(flat_template, flat_aligned),
-            edge_agreement(flat_aligned, flat_template),
+            edge_agreement(flat.template, flat_aligned),
+            edge_agreement(flat_aligned, flat.template),
         )
         if score > best.score:
             best = Alignment(Image.fromarray(aligned), matrix, score, "")
@@ -978,30 +1103,22 @@ def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None)
         # A warm cast can flag most of the paper as red. Recover geometry from
         # median-filtered luminance, including printed frame corners on forms
         # with too little distinct texture for feature matching.
-        def luminance(page):
-            return normalize_lighting(
-                cv2.medianBlur(cv2.cvtColor(page, cv2.COLOR_RGB2GRAY), 3)
-            )
-
-        gray_image, gray_template = luminance(rgb), luminance(ref)
-        small_image, si = _scaled(gray_image)
-        small_template, st = _scaled(gray_template)
-        reference = _print_contrast(gray_template)
+        gray_plane = luminance_plane()
         flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
 
         def verify(matrix):
             gray = cv2.warpPerspective(
-                gray_image, matrix, (w, h), flags=flags, borderValue=255
+                gray_plane.image, matrix, (w, h), flags=flags, borderValue=255
             )
             coverage = cv2.warpPerspective(
-                np.full(gray_image.shape, 255, np.uint8),
+                np.full(gray_plane.image.shape, 255, np.uint8),
                 matrix,
                 (w, h),
                 flags=flags,
                 borderValue=0,
             )
             return _contrast_agreement(
-                reference, _print_contrast(gray), coverage == 255
+                gray_plane.print_contrast, _print_contrast(gray), coverage == 255
             )
 
         if best.matrix is not None:
@@ -1009,11 +1126,10 @@ def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None)
         for estimate in (_rule_homography, _feature_homography):
             if best.score >= max(0.97, min_score):
                 break
-            start = estimate(small_image, small_template)
+            start = gray_plane.seed(estimate)
             if start is None:
                 continue
-            small = _refine_ecc(small_image, small_template, start)
-            matrix = np.diag([1 / si, 1 / si, 1.0]) @ small @ np.diag([st, st, 1.0])
+            matrix = gray_plane.refine(start, sample_ecc)
             projected = cv2.perspectiveTransform(corners, matrix)
             if (
                 not cv2.isContourConvex(projected)
@@ -1030,7 +1146,7 @@ def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None)
         return Alignment(None, best.matrix, best.score,
                          f"對齊後框線只吻合 {best.score:.0%}（需 {min_score:.0%}），可能不是同版選票或影像變形過大。")
     # Warp source coverage with the same interpolation as the scan to find border fill.
-    coverage = cv2.warpPerspective(np.full(flat_image.shape, 255, np.uint8), best.matrix, (w, h),
+    coverage = cv2.warpPerspective(np.full(rgb.shape[:2], 255, np.uint8), best.matrix, (w, h),
                                    flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=0)
     missing = coverage < 255
     if zones is not None:
