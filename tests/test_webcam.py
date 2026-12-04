@@ -1,3 +1,5 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 import unittest
 from queue import Queue
@@ -6,10 +8,9 @@ from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
-from PIL import Image
 
 from app import BallotPanel
-from tests.helpers import NAMES, SAMPLES, new_test_root, wait_for_ballot
+from tests.helpers import CASES, NAMES, example, glare_photo, new_test_root, wait_for_ballot
 
 
 class WebcamTests(unittest.TestCase):
@@ -21,8 +22,7 @@ class WebcamTests(unittest.TestCase):
         wait_for_ballot(self.panel)
         self.device = Mock()
         self.device.isOpened.return_value = True
-        with Image.open(SAMPLES / "02.png") as sample:
-            self.frame = cv2.cvtColor(np.asarray(sample.convert("RGB")), cv2.COLOR_RGB2BGR)
+        self.frame = cv2.cvtColor(np.asarray(example(CASES[0])), cv2.COLOR_RGB2BGR)
         self.device.read.return_value = (True, self.frame)
         self.released = Event()
         self.device.release.side_effect = self.released.set
@@ -79,16 +79,19 @@ class WebcamTests(unittest.TestCase):
 
     def test_glare_from_file_and_camera_requests_retake_then_clears(self):
         panel = self.panel
-        panel.load(SAMPLES / "02.png")
+        panel.install_image("ballot.png", example(CASES[0]))
         wait_for_ballot(panel)
         panel.confirm()
         expected_reading = panel.result
         panel.show_annotations.set(True)
         panel.render()
         self.assertTrue(panel.canvas.find_withtag("rect"))
-        path = SAMPLES / "webcam" / "15.jpg"
-        panel.load(path)
-        wait_for_ballot(panel)
+        photo = glare_photo()
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "glare.png"
+            photo.save(path)
+            panel.load(path)
+            wait_for_ballot(panel)
         self.assertIn("局部過曝", panel.reason.get())
         self.assertIn("第 3 欄", panel.reason.get())
         reason = panel.reason.get()
@@ -100,8 +103,7 @@ class WebcamTests(unittest.TestCase):
         panel.confirm()
         self.assertFalse(panel.confirmed)
 
-        with Image.open(path) as photo:
-            clipped = cv2.cvtColor(np.asarray(photo.convert("RGB")), cv2.COLOR_RGB2BGR)
+        clipped = cv2.cvtColor(np.asarray(photo), cv2.COLOR_RGB2BGR)
         for frame, expected in ((clipped, "需重拍"), (self.frame, "待核對欄位")):
             self.device.read.return_value = (True, frame)
             self.released.clear()

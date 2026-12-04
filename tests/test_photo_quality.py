@@ -7,7 +7,7 @@ from PIL import Image
 
 from detect import Alignment, align_to_template, load_layout
 from photo_quality import capture_issue, load_photo
-from tests.helpers import CASES, LAYOUT, SAMPLES, example
+from tests.helpers import CASES, LAYOUT, example, glare_photo
 
 
 class PhotoQualityTests(unittest.TestCase):
@@ -85,7 +85,7 @@ class PhotoQualityTests(unittest.TestCase):
 
     def test_tinted_webcam_highlight_still_requires_a_retake(self):
         layout = load_layout(LAYOUT)
-        rgb = np.asarray(load_photo(SAMPLES / "webcam" / "15.jpg"))
+        rgb = np.asarray(glare_photo())
         photo = Image.fromarray((rgb * [.94, .92, .88]).astype(np.uint8))
         aligned = align_to_template(photo, layout.template, zones=layout.labels)
         self.assertTrue(aligned.ok)

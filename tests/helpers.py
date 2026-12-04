@@ -4,15 +4,13 @@ from time import monotonic, sleep
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
-SAMPLES = ASSETS / "samples"
 SAMPLE = ASSETS / "ballot-blank.png"
 LAYOUT = ASSETS / "ballot-layout.json"
-FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 NAMES = ("1 林甲辰", "2 陳乙安", "3 吳丙禾")
 CASES = ("單人單印", "同一人兩印", "兩人各一印", "跨越分隔線", "疑似折疊反印", "完全空白",
@@ -40,6 +38,18 @@ def wait_for_ballot(panel):
     wait_for_tk(panel, lambda: not panel.loading_label.winfo_manager())
 
 
+def seal_mask(round_frame=False):
+    mask = Image.new("L", (53, 91))
+    draw = ImageDraw.Draw(mask)
+    frame = draw.ellipse if round_frame else draw.rectangle
+    frame((0, 0, 52, 90), outline=255, width=4)
+    for y in (18, 51):
+        draw.rectangle((15, y, 37, y + 21), outline=255, width=3)
+        draw.line((15, y + 10, 37, y + 10), fill=255, width=3)
+        draw.line((26, y, 26, y + 21), fill=255, width=3)
+    return mask
+
+
 def example(case):
     with Image.open(SAMPLE) as src:
         pixels = np.array(src.convert("RGB"))
@@ -61,9 +71,15 @@ def example(case):
         cv2.line(pixels, (x, y), tip, ink, 4, cv2.LINE_AA)
     page = Image.fromarray(pixels)
     if case in CASES[6:]:
-        with Image.open(FIXTURES / "sample-private-seal.png") as seal:
-            page.paste("#ad2534", (710, 107), seal)
+        page.paste("#ad2534", (710, 107), seal_mask())
     return page
+
+
+def glare_photo():
+    pixels = np.array(example(CASES[2]))
+    patch = pixels[84:222, 780:948]
+    patch[:] = np.minimum(255, patch * .20 + 215)
+    return photograph(Image.fromarray(pixels), [(70, 48), (992, 25), (1010, 660), (48, 637)], (1060, 710))[0]
 
 
 def photograph(image, quad, size):

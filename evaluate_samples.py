@@ -1,15 +1,12 @@
-"""逐張比對固定票樣與人工標註。
+"""逐張比對自備影像與 assets/samples/cases.json 的人工標註。
 
     python evaluate_samples.py                 # 12 張基準票樣
     python evaluate_samples.py --webcam        # 10 張 Webcam 壓力樣本
-    python evaluate_samples.py --holdout       # 獨立封存的 24 張攝影樣本
-    python evaluate_samples.py --confirm-holdout  # 第二組獨立封存的 24 張攝影樣本
     python evaluate_samples.py --auto-columns  # 舊的逐張找欄診斷流程
 """
 import argparse
 from collections import Counter
 from dataclasses import dataclass
-import hashlib
 import json
 from pathlib import Path
 
@@ -22,10 +19,6 @@ from photo_quality import capture_issue, load_photo
 DATA = Path(__file__).resolve().parent / "assets" / "samples"
 ACCEPTED = "位置初判有效"
 REVIEW = "需複核"
-HOLDOUT_SHA256 = "d9e269b7cabb774b2da73754ac1f9622f42b18cc7ea4eee3aa532f218c59a575"
-CONFIRMATION_SHA256 = "5a483f62df3d41feed6fbbabcdac7d5316999f2e015dc9ed4b489213152f7818"
-# (readable cases, minimum exact readable dispositions, required abstentions).
-TARGETS = {"webcam": (9, 9, 1), "holdout": (18, 17, 6), "confirmation": (18, 17, 6)}
 
 
 @dataclass
@@ -76,17 +69,7 @@ def evaluate(path, columns, layout, auto_columns):
 
 
 def load_cases(suite):
-    if suite in ("holdout", "confirmation"):
-        data = (DATA / suite / "cases.json").read_bytes()
-        digest = HOLDOUT_SHA256 if suite == "holdout" else CONFIRMATION_SHA256
-        if hashlib.sha256(data).hexdigest() != digest:
-            raise ValueError("封存保留集 cases.json 的 SHA-256 不符。")
-        labels = json.loads(data)
-        for case in labels["cases"]:
-            if hashlib.sha256((DATA / case["file"]).read_bytes()).hexdigest() != case["sha256"]:
-                raise ValueError(f"封存影像 {case['file']} 的 SHA-256 不符。")
-    else:
-        labels = json.loads((DATA / "cases.json").read_text(encoding="utf-8"))
+    labels = json.loads((DATA / "cases.json").read_text(encoding="utf-8"))
     cases = labels["webcam_cases" if suite == "webcam" else "cases"]
     return labels, cases
 
@@ -139,9 +122,8 @@ def meets_target(suite, counts):
     if suite == "baseline":
         return (counts["readable"] >= 12 and counts["readable_correct"] == counts["readable"]
                 and counts["retake_correct"] == counts["retake"] and counts["unsafe"] == 0)
-    readable, minimum, unreadable = TARGETS[suite]
-    return (counts["readable"] == readable and counts["readable_correct"] >= minimum
-            and counts["retake"] == counts["retake_correct"] == unreadable and counts["unsafe"] == 0)
+    return (suite == "webcam" and counts["readable"] == counts["readable_correct"] == 9
+            and counts["retake"] == counts["retake_correct"] == 1 and counts["unsafe"] == 0)
 
 
 def ratio(a, b):
@@ -151,17 +133,16 @@ def ratio(a, b):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--auto-columns", action="store_true", help="改用舊的逐張找欄流程作診斷比較")
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--webcam", action="store_const", dest="suite", const="webcam", help="評測 Webcam 壓力樣本")
-    group.add_argument("--holdout", action="store_const", dest="suite", const="holdout", help="驗證雜湊並評測封存保留集")
-    group.add_argument("--confirm-holdout", action="store_const", dest="suite", const="confirmation",
-                       help="驗證雜湊並評測第二組獨立封存影像")
-    parser.set_defaults(suite="baseline")
+    parser.add_argument("--webcam", action="store_const", dest="suite", const="webcam",
+                        default="baseline", help="評測 Webcam 壓力樣本")
     args = parser.parse_args(argv)
     try:
         labels, cases = load_cases(args.suite)
     except (OSError, ValueError) as error:
         parser.exit(2, f"無法讀取評估集：{error}\n")
+    for case in cases:
+        if not (DATA / case["file"]).is_file():
+            parser.exit(2, f"缺少評測影像 {case['file']}。請依 cases.json 將影像放入 {DATA}。\n")
     layout = load_layout((DATA / labels["layout"]).resolve())
     if len(layout.names) != len(labels["columns"]):
         parser.exit(2, "分區設定的候選人數與標註欄數不同。\n")

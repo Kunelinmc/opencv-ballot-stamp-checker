@@ -3,7 +3,6 @@ from dataclasses import dataclass
 from functools import partial
 from queue import Empty, SimpleQueue
 from threading import Thread
-import json
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 import webbrowser
@@ -21,22 +20,8 @@ TEXT, MUTED, PAPER = "#172b32", "#52656b", "#ffffff"
 TEAL, BOARD = "#007568", "#e4eae9"
 
 ASSETS = Path(__file__).resolve().parent / "assets"
-SAMPLES = ASSETS / "samples"
 GUIDE = "https://info.cec.gov.tw/vote2026/static/file/fb2c5ff658f6446b84b6b9479dd69da3.pdf"
 COLORS = {"位置初判有效": TEAL, "疑似無效": "#a33629", "需複核": "#855805", "需重拍": "#a33629"}
-
-
-def load_sample_catalog():
-    catalog = json.loads((SAMPLES / "cases.json").read_text(encoding="utf-8"))
-    cases = catalog["cases"]
-    if not isinstance(cases, list) or not cases:
-        raise ValueError("清單內沒有範例。")
-    cases = cases + catalog.get("webcam_cases", [])
-    for case in cases:
-        if not isinstance(case, dict) or not all(isinstance(case.get(key), str) and case[key].strip()
-                                                 for key in ("file", "scenario")):
-            raise ValueError("範例須提供檔名及情境。")
-    return cases, SAMPLES / catalog["layout"]
 
 
 @dataclass
@@ -110,20 +95,12 @@ class BallotPanel(tk.Frame):
         self.marks = []
         self.confirmed = False
         self.active_layout = None
-        catalog_error = ""
         try:
-            self.sample_cases, layout_path = load_sample_catalog()
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            self.sample_cases = []
-            layout_path = ASSETS / "ballot-layout.json"
-            catalog_error = f"無法載入範例清單：{error}"
-        try:
-            self.sample_layout = load_layout(layout_path)
+            self.layout = load_layout(ASSETS / "ballot-layout.json")
         except (ValueError, OSError, KeyError) as error:
-            self.sample_layout = None
+            self.layout = None
             print(f"無法載入預設分區設定：{error}")
-        self.layout = self.sample_layout
-        self.document_name = tk.StringVar(self)
+        self.document_name = tk.StringVar(self, value="請開啟選票影像")
         self.source_image = self.image = self.photo = None
         self.retake = None
         self.webcam = None
@@ -136,7 +113,7 @@ class BallotPanel(tk.Frame):
         self.ox, self.oy = 0, 0
         self.scale = self.fit_scale = 1.0
         self.state = tk.StringVar()
-        self.reason = tk.StringVar(value=catalog_error)
+        self.reason = tk.StringVar()
         self.metrics = tk.StringVar()
 
         header = tk.Frame(self, bg=PAPER, padx=20, pady=12)
@@ -144,9 +121,6 @@ class BallotPanel(tk.Frame):
         self.button(header, "開啟影像…", self.open_file, primary=True).pack(side="right")
         self.webcam_button = self.button(header, "Webcam 拍攝…", self.open_webcam)
         self.webcam_button.pack(side="right", padx=(8, 0))
-        sample_button = self.button(header, "載入範例", self.load_sample)
-        sample_button.configure(state="normal" if self.sample_cases else "disabled")
-        sample_button.pack(side="right", padx=8)
         self.blank_button = self.button(header, "比對空白票樣…", self.choose_blank)
         self.blank_button.configure(state="disabled")
         self.blank_button.pack(side="right", padx=4)
@@ -180,10 +154,6 @@ class BallotPanel(tk.Frame):
             self.canvas.bind(f"<ButtonPress-{button}>", lambda e: setattr(self, "pan", (e.x, e.y)))
             self.canvas.bind(f"<B{button}-Motion>", self.move_view)
             self.canvas.bind(f"<ButtonRelease-{button}>", lambda _: setattr(self, "pan", None))
-        if self.sample_cases:
-            self.load_sample()
-        else:
-            self.document_name.set("請開啟選票影像")
 
     def label(self, parent, value, size, fg, bold=False, wrap=0, pady=0):
         opts = {"textvariable": value} if isinstance(value, tk.Variable) else {"text": value}
@@ -210,8 +180,8 @@ class BallotPanel(tk.Frame):
             return
         self.webcam = WebcamDialog(self, lambda image: self.install_image("Webcam 拍攝", image))
 
-    def load(self, path, *, sample=False):
-        self.install_image(path, sample=sample)
+    def load(self, path):
+        self.install_image(path)
 
     def fit(self, redraw=True):
         if self.source_image is None:
@@ -277,17 +247,6 @@ class BallotPanel(tk.Frame):
             self.render()
 
     def build_controls(self, parent):
-        sampler = tk.Frame(parent, bg=PAPER)
-        sampler.pack(fill="x", pady=(0, 8))
-        tk.Label(sampler, text="範例票樣", bg=PAPER, fg=TEXT, font=(self.font_family, 10)).pack(side="left", padx=(0, 5))
-        labels = [f"{case['file']} · {case['scenario']}" for case in self.sample_cases]
-        self.sample_picker = ttk.Combobox(sampler, values=labels, state="readonly")
-        self.sample_picker.pack(side="left", fill="x", expand=True)
-        if labels:
-            self.sample_picker.current(0)
-        else:
-            self.sample_picker.configure(state="disabled")
-        self.sample_picker.bind("<<ComboboxSelected>>", lambda _: self.load_sample())
         self.label(parent, "圈選位置初判", 10, MUTED)
         self.loading_label = tk.Label(parent, bg=PAPER, fg=TEAL, anchor="w", wraplength=305)
         self.status_label = self.label(parent, self.state, 21, TEXT, bold=True)
@@ -326,16 +285,10 @@ class BallotPanel(tk.Frame):
                          bg=PAPER, fg=TEAL, relief="flat", cursor="hand2", anchor="w", font=(self.font_family, 9))
         link.pack(fill="x")
 
-    def load_sample(self):
-        index = self.sample_picker.current()
-        if index >= 0:
-            self.load(SAMPLES / self.sample_cases[index]["file"], sample=True)
-
-    def install_image(self, path, paper=None, *, sample=False):
-        layout = self.sample_layout if sample else self.layout
+    def install_image(self, path, paper=None):
         self._submit_job(f"正在處理 {Path(path).name}…", "無法開啟影像",
-                         partial(prepare_ballot, path if paper is None else paper, layout),
-                         partial(self._show_ballot, path, sample))
+                         partial(prepare_ballot, path if paper is None else paper, self.layout),
+                         partial(self._show_ballot, path))
 
     def _submit_job(self, message, error_title, work, apply):
         self.loading_label.configure(text=message)
@@ -386,12 +339,12 @@ class BallotPanel(tk.Frame):
             if isinstance(widget, tk.BaseWidget) and widget is not self.master and widget is not self.root:
                 setattr(self, name, None)
 
-    def _show_ballot(self, path, sample, ballot):
+    def _show_ballot(self, path, ballot):
         self.source_image, self.image = ballot.source, ballot.image
         self.to_source, self.offsets = ballot.matrix, ballot.offsets
         self.active_layout = ballot.layout
         self.using_blank = ballot.layout is not None
-        self.confirmed = sample and self.using_blank
+        self.confirmed = False
         self.retake = ballot.retake
         self.fields, self.marks = ballot.fields, ballot.marks
         self.matches_blank = ballot.matches_blank

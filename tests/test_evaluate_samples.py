@@ -1,9 +1,5 @@
 from collections import Counter
-import hashlib
 import io
-import json
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -84,9 +80,8 @@ class EvaluationTests(unittest.TestCase):
 
     def test_thresholds_count_correct_dispositions_and_unsafe_valid_votes(self):
         self.assertFalse(meets_target("baseline", Counter(readable=1, readable_correct=1)))
-        for suite, readable, minimum, unreadable in (("baseline", 12, 12, 0), ("webcam", 9, 9, 1),
-                                                    ("holdout", 18, 17, 6), ("confirmation", 18, 17, 6)):
-            counts = Counter(readable=readable, readable_correct=minimum, retake=unreadable,
+        for suite, readable, unreadable in (("baseline", 12, 0), ("webcam", 9, 1)):
+            counts = Counter(readable=readable, readable_correct=readable, retake=unreadable,
                              retake_correct=unreadable)
             with self.subTest(suite=suite):
                 self.assertTrue(meets_target(suite, counts))
@@ -111,23 +106,3 @@ class EvaluationTests(unittest.TestCase):
         detect.assert_not_called()
         self.assertEqual((observation.status, observation.names, observation.marks, observation.retake),
                          (None, (), Counter(), "範圍不全"))
-
-    def test_hash_validation_rejects_changes_to_labels_and_images(self):
-        for suite in ("holdout", "confirmation"):
-            with self.subTest(suite=suite), TemporaryDirectory() as folder:
-                root = Path(folder)
-                image = root / suite / "01.jpg"
-                image.parent.mkdir()
-                image.write_bytes(b"example bytes")
-                manifest = image.parent / "cases.json"
-                record = {"file": f"{suite}/01.jpg", "sha256": hashlib.sha256(image.read_bytes()).hexdigest()}
-                manifest.write_text(json.dumps({"cases": [record]}), encoding="utf-8")
-                digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
-                with patch("evaluate_samples.DATA", root), patch(f"evaluate_samples.{suite.upper()}_SHA256", digest):
-                    self.assertEqual(load_cases(suite)[1], [record])
-                    image.write_bytes(b"altered image")
-                    with self.assertRaisesRegex(ValueError, r"01\.jpg"):
-                        load_cases(suite)
-                    manifest.write_text("{}", encoding="utf-8")
-                    with self.assertRaisesRegex(ValueError, r"cases\.json"):
-                        load_cases(suite)

@@ -4,8 +4,9 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
-from detect import Field, align_to_template, classify_shape, find_marks, printed_lines_match, read_vote, suggest_columns
-from tests.helpers import CASES, FIXTURES, NAMES, SAMPLE, SAMPLES, example, photograph
+from detect import (Field, align_to_template, classify_shape, find_marks, load_layout, printed_lines_match,
+                    read_vote, suggest_columns)
+from tests.helpers import CASES, LAYOUT, NAMES, SAMPLE, example, photograph, seal_mask
 
 
 class BallotTests(unittest.TestCase):
@@ -23,11 +24,14 @@ class BallotTests(unittest.TestCase):
             ("疑似無效", ()), ("疑似無效", (NAMES[1],)),
         ]
         self.assertEqual(len(self.fields), 3)
+        layout = load_layout(LAYOUT)
+        modes = (("boxes", self.fields, None), ("zones", layout.fields(), layout.labels))
         for case, result in zip(CASES, expected):
-            with self.subTest(case=case):
-                image = example(case)
-                reading = read_vote(find_marks(image, self.blank), self.fields, compared_blank=True)
-                self.assertEqual((reading.status, reading.names), result)
+            marks = find_marks(example(case), self.blank)
+            for mode, fields, zones in modes:
+                with self.subTest(case=case, mode=mode):
+                    reading = read_vote(marks, fields, compared_blank=True, zones=zones)
+                    self.assertEqual((reading.status, reading.names), result)
         r = read_vote(find_marks(example(CASES[3]), self.blank), self.fields)
         self.assertEqual(r.assignments, ((NAMES[0], NAMES[1]),))
 
@@ -61,8 +65,9 @@ class BallotTests(unittest.TestCase):
                 stamp_only = stamp.crop((702, 99, 768, 205))
                 rotated = stamp_only.rotate(angle, Image.Resampling.BICUBIC, expand=True, fillcolor="white")
                 self.assertEqual([m.kind for m in find_marks(rotated)], ["疑似方框私章"])
-        with Image.open(FIXTURES / "round-seal-form.png") as sheet:
-            self.assertEqual([m.kind for m in find_marks(sheet)], ["疑似圓框私章"])
+        sheet = Image.new("RGB", (120, 140), "white")
+        sheet.paste("#ad2534", (30, 20), seal_mask(round_frame=True))
+        self.assertEqual([m.kind for m in find_marks(sheet)], ["疑似圓框私章"])
         both = example("圈選章加蓋私章")
         # With no blank, inspect the voting row alone (the portraits also contain red).
         voting_row = both.crop((0, 0, both.width, 205))
@@ -82,10 +87,6 @@ class BallotTests(unittest.TestCase):
             self.assertEqual([m.kind for m in marks], ["疑似方框私章"])
         incomplete = example("只有姓名私章").crop((711, 99, 768, 205))
         self.assertEqual(find_marks(incomplete)[0].kind, "影像邊緣")
-
-    def test_shadow_is_not_added_ink_when_comparing_with_blank(self):
-        with Image.open(SAMPLES / "05.png") as scan:
-            self.assertEqual([m.kind for m in find_marks(scan, self.blank)], ["圈選章"])
 
     def test_camera_color_cast_keeps_a_thin_added_pen_stroke(self):
         blank = Image.new("RGB", (260, 160), "white")

@@ -71,20 +71,6 @@ class ZoneMaskTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "黑色"):
                 load_layout(folder / "l.json")
 
-    def test_examples_with_zones(self):
-        blank = self.layout.template
-        expected = [
-            ("位置初判有效", (NAMES[1],)), ("位置初判有效", (NAMES[1],)),
-            ("疑似無效", (NAMES[0], NAMES[2])), ("需複核", ()),
-            ("需複核", (NAMES[2],)), ("需複核", ()),
-            ("疑似無效", ()), ("疑似無效", (NAMES[1],)),
-        ]
-        for case, result in zip(CASES, expected):
-            with self.subTest(case=case):
-                marks = find_marks(example(case), blank)
-                reading = read_vote(marks, self.fields, compared_blank=True, zones=self.layout.labels)
-                self.assertEqual((reading.status, reading.names), result)
-
     def test_shares_on_dividing_line(self):
         marks = find_marks(example(CASES[3]), self.layout.template)
         shares = zone_shares(marks[0], self.layout.labels, 3)

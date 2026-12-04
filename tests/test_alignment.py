@@ -7,7 +7,7 @@ from PIL import Image
 
 import detect
 from detect import align_to_template, find_marks, load_layout, read_vote
-from tests.helpers import CASES, FIXTURES, LAYOUT, NAMES, SAMPLES, example, photograph
+from tests.helpers import CASES, LAYOUT, NAMES, example, photograph
 
 
 class AlignmentTests(unittest.TestCase):
@@ -104,17 +104,6 @@ class AlignmentTests(unittest.TestCase):
             self.assertEqual(result.score, 1.0)
             self.assertEqual(flatten.call_count, 3)  # Both the ballot and the new blank.
 
-    def test_cropped_photos_use_dense_ecc_directly(self):
-        for name in ("holdout/24.jpg", "confirmation/10.jpg"):
-            with (
-                self.subTest(name=name),
-                Image.open(SAMPLES / name) as photo,
-                patch("detect._sampled_ecc", wraps=detect._sampled_ecc) as sampled,
-            ):
-                result = align_to_template(photo, self.layout.template, zones=self.layout.labels)
-                self.assertTrue(result.incomplete, result.message)
-                sampled.assert_not_called()
-
     def test_cropped_candidate_area_is_rejected(self):
         page = example(CASES[0])
         # Put a second stamp in candidate 1's cell, then crop it out of the scan.
@@ -123,24 +112,19 @@ class AlignmentTests(unittest.TestCase):
         crop = (610, 0, *page.size)
         cropped = page.crop(crop)
         self.assertEqual(len(find_marks(cropped, self.layout.template.crop(crop))), 1)
-        result = align_to_template(cropped, self.layout.template)
+        result = align_to_template(cropped, self.layout.template, zones=self.layout.labels)
         self.assertFalse(result.ok)
         self.assertTrue(result.incomplete, result.message)
 
-    def test_webcam_warm_light_motion_blur_and_oblique_focus(self):
-        for number in (14, 17, 21):
-            with self.subTest(number=number), Image.open(SAMPLES / "webcam" / f"{number}.jpg") as photo:
-                result = align_to_template(photo, self.layout.template, zones=self.layout.labels)
-                self.assertTrue(result.ok, result.message)
-                self.assertGreaterEqual(result.score, .85)
-
     def test_high_noise_photo_centres_the_printed_rules(self):
-        with Image.open(SAMPLES / "webcam" / "13.jpg") as photo:
-            result = align_to_template(photo, self.layout.template, zones=self.layout.labels)
+        photo, truth = photograph(example(CASES[0]), [(95, 66), (1125, 21), (1185, 645), (141, 697)], (1280, 720))
+        noise = np.random.default_rng(13).normal(0, 12, (photo.height, photo.width, 3))
+        noisy = Image.fromarray(np.clip(np.asarray(photo) * .75 + noise, 0, 255).astype(np.uint8))
+        result = align_to_template(noisy, self.layout.template, zones=self.layout.labels)
         self.assertTrue(result.ok, result.message)
-        # Intersections measured at the ink centerlines of the large left-hand frame.
+        # Project the printed frame corners using the known camera transform.
         template = np.float32([[54.8, 96.7], [453.2, 96.7], [453.2, 688.2], [54.8, 688.2]])
-        measured = np.float32([[164.8, 150.7], [501, 133.8], [540.7, 616.9], [198.7, 637.1]])
+        measured = cv2.perspectiveTransform(template[None], truth)[0]
         projected = cv2.perspectiveTransform(template[None], result.matrix)[0]
         self.assertLess(np.abs(projected - measured).max(), 1)
 
@@ -176,8 +160,10 @@ class AlignmentTests(unittest.TestCase):
                 self.assertEqual((reading.status, reading.names), ("疑似無效", (NAMES[0], NAMES[2])))
 
     def test_unrelated_form_is_rejected(self):
-        with Image.open(FIXTURES / "round-seal-form.png") as form:
-            result = align_to_template(form.convert("RGB"), self.layout.template)
+        form = np.full((600, 850, 3), 255, np.uint8)
+        for y in range(50, 500, 80):
+            cv2.rectangle(form, (40, y), (810, y + 55), (60, 60, 60), 3)
+        result = align_to_template(Image.fromarray(form), self.layout.template)
         self.assertFalse(result.ok)
         self.assertIsNone(result.image)
         self.assertTrue(result.message)

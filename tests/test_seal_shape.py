@@ -5,7 +5,7 @@ import numpy as np
 from PIL import Image
 
 from detect import find_marks
-from tests.helpers import FIXTURES
+from tests.helpers import seal_mask
 
 
 class CameraSealTests(unittest.TestCase):
@@ -19,8 +19,8 @@ class CameraSealTests(unittest.TestCase):
         return [mark.kind for mark in find_marks(photo, blank)]
 
     def test_small_blue_lettered_seal(self):
-        with Image.open(FIXTURES / "sample-private-seal.png") as seal:
-            mask = np.array(seal.resize((36, 60), Image.Resampling.LANCZOS), dtype=np.float32) / 255
+        seal = seal_mask().resize((36, 60), Image.Resampling.LANCZOS)
+        mask = np.array(seal, dtype=np.float32) / 255
         self.assertEqual(self.photograph(mask), ["疑似方框私章"])
 
     def test_simple_ink_inside_a_blue_frame_is_not_lettering(self):
