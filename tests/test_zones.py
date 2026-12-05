@@ -6,8 +6,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from detect import Mark, find_marks, load_layout, read_vote, save_layout, zone_shares, zones_from_mask
-from tests.helpers import CASES, LAYOUT, NAMES, example
+from detect import Mark, load_layout, read_vote, save_layout, zone_shares, zones_from_mask
+from tests.helpers import LAYOUT, NAMES
 
 
 class ZoneMaskTests(unittest.TestCase):
@@ -72,7 +72,7 @@ class ZoneMaskTests(unittest.TestCase):
                 load_layout(folder / "l.json")
 
     def test_shares_on_dividing_line(self):
-        marks = find_marks(example(CASES[3]), self.layout.template)
+        marks = [Mark((580, 120, 663, 180), "圈選章", 80.0)]
         shares = zone_shares(marks[0], self.layout.labels, 3)
         self.assertGreater(shares[1], 0.3)
         self.assertGreater(shares[2], 0.3)

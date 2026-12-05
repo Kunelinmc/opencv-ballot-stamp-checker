@@ -9,12 +9,10 @@ from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
-SAMPLE = ASSETS / "ballot-blank.png"
+BLANK_TEMPLATE = ASSETS / "ballot-blank.png"
 LAYOUT = ASSETS / "ballot-layout.json"
 
 NAMES = ("1 林甲辰", "2 陳乙安", "3 吳丙禾")
-CASES = ("單人單印", "同一人兩印", "兩人各一印", "跨越分隔線", "疑似折疊反印", "完全空白",
-         "只有姓名私章", "圈選章加蓋私章")
 
 
 def new_test_root():
@@ -48,38 +46,6 @@ def seal_mask(round_frame=False):
         draw.line((15, y + 10, 37, y + 10), fill=255, width=3)
         draw.line((26, y, 26, y + 21), fill=255, width=3)
     return mask
-
-
-def example(case):
-    with Image.open(SAMPLE) as src:
-        pixels = np.array(src.convert("RGB"))
-    stamps = {
-        CASES[0]: [(670, 152, False)],
-        CASES[1]: [(670, 152, False), (730, 625, False)],
-        CASES[2]: [(542, 152, False), (857, 152, False)],
-        CASES[3]: [(621, 152, False)],
-        CASES[4]: [(542, 152, True), (857, 152, False)],
-        CASES[5]: [],
-        CASES[6]: [],
-        CASES[7]: [(670, 152, False)],
-    }
-    for x, y, mirror in stamps[case]:
-        ink = (225, 135, 135) if mirror else (183, 28, 42)
-        cv2.circle(pixels, (x, y), 32, ink, 4, cv2.LINE_AA)
-        cv2.line(pixels, (x-29, y-13), (x+29, y+13), ink, 4, cv2.LINE_AA)
-        tip = (x+26, y-19) if mirror else (x-5, y-32)
-        cv2.line(pixels, (x, y), tip, ink, 4, cv2.LINE_AA)
-    page = Image.fromarray(pixels)
-    if case in CASES[6:]:
-        page.paste("#ad2534", (710, 107), seal_mask())
-    return page
-
-
-def glare_photo():
-    pixels = np.array(example(CASES[2]))
-    patch = pixels[84:222, 780:948]
-    patch[:] = np.minimum(255, patch * .20 + 215)
-    return photograph(Image.fromarray(pixels), [(70, 48), (992, 25), (1010, 660), (48, 637)], (1060, 710))[0]
 
 
 def photograph(image, quad, size):

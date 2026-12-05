@@ -70,7 +70,7 @@ python make_layout.py assets/ballot-blank.png assets/ballot-layout.json "1 林�
 
 ## 批次評測
 
-批次評測需自備選票影像。將影像放在 `assets/samples/`，並在[標註清單](assets/samples/cases.json)填入對應的相對路徑、預期章型、欄位和判讀結果。`cases` 用於基準評測，`webcam_cases` 用於拍攝影像評測。
+批次評測需自備選票影像和標註。使用時請建立 `assets/samples/`，放入影像並新增 `cases.json`。清單中的 `layout` 是相對於該目錄的版型路徑，`columns` 是依票面順序排列的候選人代號。`cases` 和 `webcam_cases` 分別列出基準與拍攝案例，每筆包含 `file`、`scenario`、`status`、`candidates` 和 `marks`。每枚印跡以 `kind` 和 `columns` 標註。
 
 ```sh
 python evaluate_samples.py

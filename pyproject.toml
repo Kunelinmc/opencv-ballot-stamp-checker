@@ -23,5 +23,4 @@ only-include = [
     "assets/ballot-blank.png",
     "assets/ballot-layout.json",
     "assets/ballot-zones.png",
-    "assets/samples/cases.json",
 ]

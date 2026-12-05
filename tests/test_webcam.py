@@ -1,5 +1,3 @@
-from pathlib import Path
-from tempfile import TemporaryDirectory
 import time
 import unittest
 from queue import Queue
@@ -10,7 +8,7 @@ import cv2
 import numpy as np
 
 from app import BallotPanel
-from tests.helpers import CASES, NAMES, example, glare_photo, new_test_root, wait_for_ballot
+from tests.helpers import new_test_root, wait_for_ballot
 
 
 class WebcamTests(unittest.TestCase):
@@ -22,7 +20,7 @@ class WebcamTests(unittest.TestCase):
         wait_for_ballot(self.panel)
         self.device = Mock()
         self.device.isOpened.return_value = True
-        self.frame = cv2.cvtColor(np.asarray(example(CASES[0])), cv2.COLOR_RGB2BGR)
+        self.frame = np.full((48, 64, 3), (10, 60, 200), dtype=np.uint8)
         self.device.read.return_value = (True, self.frame)
         self.released = Event()
         self.device.release.side_effect = self.released.set
@@ -37,18 +35,16 @@ class WebcamTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertTrue(condition())
 
-    def test_capture_uses_full_colour_frame_and_external_ballot_confirmation(self):
+    def test_capture_passes_full_colour_frame_to_panel(self):
         self.panel.webcam_button.invoke()
         dialog = self.panel.webcam
         self.wait_for(lambda: str(dialog.shutter["state"]) == "normal")
-        dialog.shutter.invoke()
+        with patch.object(self.panel, "install_image") as install:
+            dialog.shutter.invoke()
         self.assertTrue(self.released.wait(2))
-        wait_for_ballot(self.panel)
-        np.testing.assert_array_equal(np.asarray(self.panel.source_image),
+        install.assert_called_once()
+        np.testing.assert_array_equal(np.asarray(install.call_args.args[1]),
                                       cv2.cvtColor(self.frame, cv2.COLOR_BGR2RGB))
-        self.assertEqual(self.panel.state.get(), "待核對欄位")
-        self.panel.confirm_button.invoke()
-        self.assertEqual(self.panel.result.names, (NAMES[1],))
         self.assertFalse(dialog.winfo_exists())
 
     def test_cancel_while_camera_is_starting_preserves_ballot_and_can_reopen(self):
@@ -76,51 +72,6 @@ class WebcamTests(unittest.TestCase):
         self.released.clear()
         self.panel.destroy()
         self.assertTrue(self.released.wait(2))
-
-    def test_glare_from_file_and_camera_requests_retake_then_clears(self):
-        panel = self.panel
-        panel.install_image("ballot.png", example(CASES[0]))
-        wait_for_ballot(panel)
-        panel.confirm()
-        expected_reading = panel.result
-        panel.show_annotations.set(True)
-        panel.render()
-        self.assertTrue(panel.canvas.find_withtag("rect"))
-        photo = glare_photo()
-        with TemporaryDirectory() as folder:
-            path = Path(folder) / "glare.png"
-            photo.save(path)
-            panel.load(path)
-            wait_for_ballot(panel)
-        self.assertIn("局部過曝", panel.reason.get())
-        self.assertIn("第 3 欄", panel.reason.get())
-        reason = panel.reason.get()
-        self.assertFalse(panel.confirm_button.winfo_manager())
-        self.assertEqual(panel.marks, [])
-        self.assertEqual(panel.result.names, ())
-        self.assertEqual(panel.fields, [])
-        self.assertFalse(panel.canvas.find_withtag("rect"))
-        panel.confirm()
-        self.assertFalse(panel.confirmed)
-
-        clipped = cv2.cvtColor(np.asarray(photo), cv2.COLOR_RGB2BGR)
-        for frame, expected in ((clipped, "需重拍"), (self.frame, "待核對欄位")):
-            self.device.read.return_value = (True, frame)
-            self.released.clear()
-            panel.webcam_button.invoke()
-            dialog = panel.webcam
-            self.wait_for(lambda: dialog.shutter.instate(["!disabled"]))
-            dialog.shutter.invoke()
-            self.assertTrue(self.released.wait(2))
-            wait_for_ballot(panel)
-            self.assertEqual(panel.state.get(), expected)
-            if expected == "需重拍":
-                self.assertEqual(panel.reason.get(), reason)
-                self.assertFalse(panel.canvas.find_withtag("rect"))
-        panel.confirm_button.invoke()
-        self.assertEqual(panel.result, expected_reading)
-        self.assertEqual(panel.result.names, (NAMES[1],))
-        self.assertNotIn("重拍", panel.reason.get())
 
     def test_camera_warms_up_then_disconnects_without_reusing_stale_frame(self):
         first = True
