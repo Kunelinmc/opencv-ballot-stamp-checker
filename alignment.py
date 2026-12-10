@@ -425,20 +425,34 @@ def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None)
             used_sampling = True
         return refined
 
-    result = _align_once(rgb, flat, luminance_plane, min_score, zones, sample)
+    reference = np.frombuffer(pixels, np.uint8).reshape(template.height, template.width, 3)
+    tried_local = set()
+
+    def try_local(planar, *, allow_sampled=False):
+        # A sampled fit must pass the dense-retry decision on its planar score.
+        if used_sampling and not allow_sampled:
+            return planar
+        # A dense retry can recreate the same matrix. The score also affects acceptance.
+        candidate = (planar.score, tuple(planar.matrix.flat))
+        if candidate in tried_local:
+            return planar
+        tried_local.add(candidate)
+        return _refine_paper_warp(rgb, reference, planar, zones, min_score)
+
+    result = _align_once(rgb, flat, luminance_plane, min_score, zones, sample, try_local)
     if used_sampling and not (result.ok and result.score >= min(1.0, min_score + .01)
                               and _inside_camera(result.matrix, template.size, image.size)):
         # Recheck uncertain sampled fits from the original seeds.
-        result = _align_once(rgb, flat, luminance_plane, min_score, zones, None)
+        used_sampling = False
+        result = _align_once(rgb, flat, luminance_plane, min_score, zones, None, try_local)
     # Only refine an identifiable, imperfect planar fit. Clipped photographs
     # and unrelated forms must not acquire a new candidate area by warping.
     if result.matrix is not None and not result.incomplete and .75 <= result.score < .97:
-        reference = np.frombuffer(pixels, np.uint8).reshape(template.height, template.width, 3)
-        return _refine_paper_warp(rgb, reference, result, zones, min_score)
+        return try_local(result, allow_sampled=True)
     return result
 
 
-def _align_once(rgb, flat, luminance_plane, min_score, zones, sample_ecc):
+def _align_once(rgb, flat, luminance_plane, min_score, zones, sample_ecc, try_local):
     h, w = flat.template.shape
     same_size = rgb.shape[:2] == (h, w)
     candidates = []
@@ -494,12 +508,19 @@ def _align_once(rgb, flat, luminance_plane, min_score, zones, sample_ecc):
                 flags=flags,
                 borderValue=0,
             )
-            return _contrast_agreement(
-                gray_plane.print_contrast, _print_contrast(gray), coverage == 255
-            )
+            visible = coverage == 255
+            return _contrast_agreement(gray_plane.print_contrast, _print_contrast(gray), visible), visible
 
         if best.matrix is not None:
-            best = Alignment(best.image, best.matrix, verify(best.matrix), "")
+            score, visible = verify(best.matrix)
+            best = Alignment(best.image, best.matrix, score, "")
+            # If a complete planar fit already explains the printing, test paper
+            # curvature before searching for another global homography.
+            if (max(.75, min_score) <= score < .97
+                    and np.all(visible if zones is None else visible[zones != 0])):
+                corrected = try_local(best)
+                if corrected.offsets is not None:
+                    return corrected
         for estimate in (_rule_homography, _feature_homography):
             if best.score >= max(0.97, min_score):
                 break
@@ -513,7 +534,7 @@ def _align_once(rgb, flat, luminance_plane, min_score, zones, sample_ecc):
                 or cv2.contourArea(projected, oriented=True) <= 0
             ):
                 continue
-            score = verify(matrix)
+            score, _ = verify(matrix)
             if score > best.score:
                 aligned = cv2.warpPerspective(
                     rgb, matrix, (w, h), flags=flags, borderValue=(255, 255, 255)
@@ -565,8 +586,9 @@ def capture_issue(alignment: Alignment, layout: Layout) -> Retake | None:
         return Retake(RetakeCode.ALIGN_FAILED.value, "請確認版型相符，將鏡頭對正整張票後重拍。")
 
     rgb = np.asarray(alignment.image)
-    ref = np.asarray(layout.template)
-    paper = ref.min(axis=2) > 235
+    template = layout.template
+    ref = np.asarray(template if template.mode == "RGB" else template.convert("RGB"))
+    paper = cv2.inRange(ref, (236, 236, 236), (255, 255, 255)) != 0
     zone_paper = paper & (layout.labels != 0)
     if not zone_paper.any():
         return None

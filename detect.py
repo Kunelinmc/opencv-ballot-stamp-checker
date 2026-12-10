@@ -296,21 +296,22 @@ def _camera_marks(rgb, ref, paper):
     return sorted(marks, key=lambda m: (m.box[1], m.box[0]))
 
 
+def _max_channel(rgb):
+    r, g, b = cv2.split(rgb)
+    return cv2.max(cv2.max(r, g), b)
+
+
 def find_marks(image, blank=None):
     rgb = np.asarray(image.convert("RGB"))
     if blank is not None:
         if blank.size != image.size:
             raise ValueError("空白票樣與選票的像素尺寸須相同。")
         ref = np.asarray(blank.convert("RGB"))
-        original_error = cv2.absdiff(rgb, ref).max(axis=2)
+        original_error = _max_channel(cv2.absdiff(rgb, ref))
         # Sample the interior of unprinted areas so resampling a printed
         # edge cannot masquerade as a widespread change in paper color.
-        paper = (
-            cv2.erode(
-                (ref.min(axis=2) > 235).astype(np.uint8), np.ones((9, 9), np.uint8)
-            )
-            != 0
-        )
+        white = cv2.inRange(ref, (236, 236, 236), (255, 255, 255))
+        paper = cv2.erode(white, np.ones((9, 9), np.uint8)) != 0
         if np.count_nonzero(paper & (original_error > 5)) > 0.10 * np.count_nonzero(
             paper
         ):
@@ -318,8 +319,8 @@ def find_marks(image, blank=None):
         # A bright photo may reproduce white paper almost exactly. Check
         # whether blurring the reference explains widespread changes in print.
         softened = cv2.GaussianBlur(ref, (5, 5), 1.25)
-        softened_error = cv2.absdiff(rgb, softened).max(axis=2)
-        print_pixels = ref.max(axis=2) < 170
+        softened_error = _max_channel(cv2.absdiff(rgb, softened))
+        print_pixels = cv2.inRange(ref, (0, 0, 0), (169, 169, 169)) != 0
         blur_gain = cv2.subtract(original_error, softened_error)
         if np.count_nonzero(print_pixels & (blur_gain > 8)) > max(
             40, 0.15 * np.count_nonzero(print_pixels)
@@ -335,7 +336,7 @@ def find_marks(image, blank=None):
             near_print = cv2.dilate(ref_mask, np.ones((5, 5), np.uint8)) != 0
             # Blur also lightens the dark side of a printed edge. Require that
             # nearby evidence before discarding a pink stroke as colour bleed.
-            lighter = cv2.subtract(rgb, ref).max(axis=2) > 4
+            lighter = _max_channel(cv2.subtract(rgb, ref)) > 4
             blur_evidence = lighter & (softened_error < original_error)
             near_blur = (
                 cv2.dilate(blur_evidence.astype(np.uint8), np.ones((9, 9), np.uint8))
