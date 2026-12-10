@@ -1,10 +1,12 @@
+from io import BytesIO
 import unittest
 
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
-from detect import Field, classify_shape, find_marks, read_vote
+from detect import classify_shape, find_marks, read_vote
+from models import Field, load_photo
 from tests.helpers import seal_mask
 
 
@@ -54,6 +56,18 @@ class BallotTests(unittest.TestCase):
         fields = [Field("甲", (0, 0, 10, 10))]
         self.assertEqual(read_vote([], fields, matches_blank=True).status, "疑似無效")
         self.assertEqual(read_vote([], fields).status, "需複核")
+
+    def test_photo_loading_honors_orientation_and_white_background(self):
+        image = Image.new("RGBA", (2, 1))
+        image.putpixel((1, 0), (30, 40, 50, 255))
+        exif = Image.Exif()
+        exif[274] = 6  # display 90 degrees clockwise
+        stream = BytesIO()
+        image.save(stream, format="PNG", exif=exif)
+        stream.seek(0)
+        photo = load_photo(stream)
+        self.assertEqual(photo.size, (1, 2))
+        self.assertEqual(list(photo.getdata()), [(255, 255, 255), (30, 40, 50)])
 
 
 if __name__ == "__main__":

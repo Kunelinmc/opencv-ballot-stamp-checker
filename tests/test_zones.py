@@ -6,7 +6,9 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from detect import Mark, load_layout, read_vote, save_layout, zone_shares, zones_from_mask
+from detect import read_vote, zone_shares
+from layout import load_layout, zones_from_mask
+from models import Mark
 from tests.helpers import LAYOUT, NAMES
 
 
@@ -24,30 +26,6 @@ class ZoneMaskTests(unittest.TestCase):
         # The stub, legend, gutters and footer belong to no candidate.
         for x, y in ((200, 150), (415, 150), (621, 150), (779, 150), (850, 710)):
             self.assertEqual(self.layout.labels[y, x], 0)
-
-    def test_mask_output_preserves_template_with_same_stem(self):
-        with tempfile.TemporaryDirectory() as folder:
-            template = Path(folder) / "election.png"
-            self.layout.template.save(template)
-            original = template.read_bytes()
-            config = template.with_suffix(".json")
-            mask = save_layout(config, NAMES, [f.box for f in self.fields], template.name)
-            self.assertTrue(template.read_bytes() == original, "空白票樣被覆寫")
-            self.assertNotEqual(mask.resolve(), template.resolve())
-            self.assertEqual(load_layout(config).names, NAMES)
-
-    def test_output_alias_is_rejected_before_writing(self):
-        with tempfile.TemporaryDirectory() as folder:
-            template = Path(folder) / "blank.png"
-            self.layout.template.save(template)
-            original = template.read_bytes()
-            config = Path(folder) / "election-layout.json"
-            mask = Path(folder) / "election-zones.png"
-            mask.hardlink_to(template)
-            with self.assertRaises(ValueError):
-                save_layout(config, NAMES, [f.box for f in self.fields], template.name)
-            self.assertFalse(config.exists())
-            self.assertTrue(template.read_bytes() == original)
 
     def test_mask_rejects_blended_colours(self):
         mask = np.zeros((20, 30, 3), np.uint8)

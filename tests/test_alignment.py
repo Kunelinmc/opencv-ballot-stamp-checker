@@ -5,8 +5,9 @@ import cv2
 import numpy as np
 from PIL import Image
 
-import detect
-from detect import align_to_template, load_layout
+import alignment
+from alignment import align_to_template
+from layout import load_layout
 from tests.helpers import LAYOUT, photograph
 
 
@@ -28,7 +29,7 @@ class AlignmentTests(unittest.TestCase):
         seed = truth.copy()
         seed[:2, 2] += 1
         with patch.object(cv2, "findTransformECC", wraps=cv2.findTransformECC) as solve:
-            result = detect._sampled_ecc(
+            result = alignment._sampled_ecc(
                 cv2.GaussianBlur(photo, (5, 5), 0).astype(np.float32),
                 cv2.GaussianBlur(template, (5, 5), 0).astype(np.float32), seed,
                 (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 50, 1e-5),
@@ -45,7 +46,7 @@ class AlignmentTests(unittest.TestCase):
         seed = np.float64([[1, .03, 16], [-.02, 1, 14], [0, 0, 1]])
         photo = cv2.warpPerspective(template, seed, (500, 360), borderValue=255)
         with patch.object(cv2, "findTransformECC", wraps=cv2.findTransformECC) as solve:
-            detect._refine_ecc(photo, template, seed)
+            alignment._refine_ecc(photo, template, seed)
         self.assertEqual([c.args[0].shape for c in solve.call_args_list], [template.shape])
 
     def test_unstable_or_failed_sampled_ecc_restarts_from_original_seed(self):
@@ -61,17 +62,17 @@ class AlignmentTests(unittest.TestCase):
                     warp[0, 2] += 4  # OpenCV updates the supplied warp in place.
                 return 1.0, warp
             with self.subTest(failure=failure), patch.object(cv2, "findTransformECC", side_effect=solve):
-                result = detect._refine_ecc(image[::-1], image, seed)
+                result = alignment._refine_ecc(image[::-1], image, seed)
                 self.assertEqual(len(starts), 3 if failure == "drift" else 2)
                 np.testing.assert_array_equal(starts[-1], seed)
                 np.testing.assert_array_equal(result, seed)
 
     def test_template_preprocessing_is_reused_until_pixels_change(self):
-        detect._template_plane.cache_clear()
-        self.addCleanup(detect._template_plane.cache_clear)
+        alignment._template_plane.cache_clear()
+        self.addCleanup(alignment._template_plane.cache_clear)
         template = self.layout.template.copy()
         self.assertTrue(align_to_template(template.copy(), template).ok)
-        with patch("detect.flatten_paper", wraps=detect.flatten_paper) as flatten:
+        with patch("alignment.flatten_paper", wraps=alignment.flatten_paper) as flatten:
             result = align_to_template(template.copy(), template)
             self.assertTrue(result.ok)
             self.assertEqual(flatten.call_count, 1)  # Only the incoming ballot.

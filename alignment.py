@@ -1,0 +1,624 @@
+"""Image preprocessing and registration of a ballot onto its blank template."""
+from functools import cached_property, lru_cache
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from models import Alignment, Layout, Retake, RetakeCode
+
+
+ALIGN_MIN_SCORE = 0.85
+_MESH_STEP = 16  # template pixels between displacement samples
+
+
+def red_ink(rgb):
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    red = (hsv[:, :, 0] < 13) | (hsv[:, :, 0] >= 167)
+    r = rgb[:, :, 0].astype(np.int16)
+    excess = r - np.maximum(rgb[:, :, 1], rgb[:, :, 2])
+    mask = (red & (excess >= 17) & (hsv[:, :, 1] >= 22)).astype(np.uint8)
+    return mask, excess
+
+
+def normalize_lighting(gray):
+    """Divide out slow changes in paper brightness before comparing ink."""
+    k = max(15, round(max(gray.shape) / 70)) | 1
+    disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    background = cv2.GaussianBlur(
+        cv2.morphologyEx(gray, cv2.MORPH_CLOSE, disk), (0, 0), k / 2
+    )
+    flat = gray.astype(np.float32) / np.maximum(background, 1).astype(np.float32) * 255
+    return np.clip(flat, 0, 255).astype(np.uint8)
+
+
+def flatten_paper(rgb):
+    """Grey image with red ink removed and uneven lighting (shadows) divided out."""
+    flat = normalize_lighting(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
+    ink = cv2.dilate(red_ink(rgb)[0], np.ones((3, 3), np.uint8)) != 0
+    flat[ink] = 255
+    return flat
+
+
+def printed_lines_match(page, ref):
+    """Verify that the fixed dark printing overlaps in both directions."""
+    if page.size != ref.size:
+        return False
+    edges = []
+    for image in (page, ref):
+        rgb = np.asarray(image.convert("RGB"))
+        dark = (rgb.max(2) < 125).astype(np.uint8) * 255
+        edges.append(cv2.Canny(dark, 40, 100))
+    kernel = np.ones((3, 3), np.uint8)
+    for a, b in (edges, edges[::-1]):
+        count = cv2.countNonZero(a)
+        if count < 40 or cv2.countNonZero(a & cv2.dilate(b, kernel)) < count * 0.90:
+            return False
+    return True
+
+
+def printed_edges(flat):
+    dark = (flat < 150).astype(np.uint8) * 255
+    return cv2.Canny(dark, 40, 100)
+
+
+def edge_agreement(flat_template, flat_image, tolerance=2):
+    """Share of the template's printed edges lying within ``tolerance`` px of the image's."""
+    reference = printed_edges(flat_template)
+    total = cv2.countNonZero(reference)
+    if total < 40:
+        return 0.0
+    size = 2 * tolerance + 1
+    near = cv2.dilate(printed_edges(flat_image), np.ones((size, size), np.uint8))
+    return cv2.countNonZero(reference & near) / total
+
+
+def _scaled(gray, limit=1600):
+    s = min(1.0, limit / max(gray.shape))
+    if s < 1:
+        gray = cv2.resize(
+            gray,
+            (round(gray.shape[1] * s), round(gray.shape[0] * s)),
+            interpolation=cv2.INTER_AREA,
+        )
+    return gray, s
+
+
+def _luminance(rgb):
+    return normalize_lighting(cv2.medianBlur(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), 3))
+
+
+@lru_cache(maxsize=2)
+def _template_plane(size, pixels, *, luminance=False):
+    # Key by content because callers can edit a PIL template in place.
+    width, height = size
+    rgb = np.frombuffer(pixels, np.uint8).reshape(height, width, 3)
+    return _luminance(rgb) if luminance else flatten_paper(rgb)
+
+
+def _orb_features(gray):
+    return cv2.ORB_create(6000).detectAndCompute(gray, None)
+
+
+@lru_cache(maxsize=2)
+def _template_features(shape, pixels):
+    return _orb_features(np.frombuffer(pixels, np.uint8).reshape(shape))
+
+
+def _feature_homography(small_image, small_template):
+    """Template -> image homography from ORB matches, or None."""
+    k1, d1 = _template_features(small_template.shape, small_template.tobytes())
+    k2, d2 = _orb_features(small_image)
+    if d1 is None or d2 is None or len(k1) < 12 or len(k2) < 12:
+        return None
+    pairs = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(d1, d2, k=2)
+    good = [p[0] for p in pairs if len(p) == 2 and p[0].distance < 0.8 * p[1].distance]
+    if len(good) < 12:
+        return None
+    src = np.float32([k1[m.queryIdx].pt for m in good])
+    dst = np.float32([k2[m.trainIdx].pt for m in good])
+    matrix, inliers = cv2.findHomography(src, dst, cv2.RANSAC, 4.0)
+    if matrix is None or int(inliers.sum()) < 12:
+        return None
+    return matrix
+
+
+def _sampled_ecc(scene, template, matrix, criteria):
+    # Filter before sampling. (x, y) on this grid is exactly (2x, 2y) on the
+    # template, even for odd dimensions. The camera grid keeps its original scale.
+    sampled = cv2.GaussianBlur(template, (5, 5), 0)[::2, ::2].copy()
+    smooth_scene = cv2.GaussianBlur(scene, (5, 5), 0)
+    start = (matrix @ np.diag([2., 2., 1.])).astype(np.float32)
+    _, coarse = cv2.findTransformECC(
+        sampled, smooth_scene, start, cv2.MOTION_HOMOGRAPHY, criteria, None, 1
+    )
+    estimate = coarse @ np.diag([.5, .5, 1.])
+    _, refined = cv2.findTransformECC(
+        template, scene, estimate.astype(np.float32), cv2.MOTION_HOMOGRAPHY,
+        (criteria[0], 2, criteria[2]), None, 5
+    )
+    # Check the correction across the sheet: a small translation at its centre
+    # can still move a distant candidate column by several camera pixels.
+    h, w = template.shape
+    corners = np.float32([[(0, 0), (w - 1, 0), (w - 1, h - 1), (0, h - 1)]])
+    before = cv2.perspectiveTransform(corners, estimate)
+    after = cv2.perspectiveTransform(corners, refined)
+    if np.isfinite(refined).all() and np.max(np.linalg.norm(after - before, axis=-1)) < .5:
+        return refined.astype(np.float64)
+    return None
+
+
+def _seed_correlation(scene, template, matrix):
+    # A well-matched seed normally converges in just a few dense iterations.
+    sample = template[::8, ::8]
+    observed = cv2.warpPerspective(
+        scene, matrix @ np.diag([8., 8., 1.]), sample.shape[::-1],
+        flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=255,
+    )
+    return cv2.computeECC(sample, observed)
+
+
+def _refine_ecc(small_image, small_template, matrix, sample_ecc=_sampled_ecc):
+    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 50, 1e-5)
+    template = cv2.GaussianBlur(small_template, (5, 5), 0).astype(np.float32)
+    scene = cv2.GaussianBlur(small_image, (5, 5), 0).astype(np.float32)
+    # Keep at least 128 samples per template axis. Correlation selects a solver
+    # only; the full-resolution print and coverage tests decide acceptance.
+    if (sample_ecc is not None and min(template.shape) >= 256
+            and _seed_correlation(small_image, small_template, matrix) < .90):
+        try:
+            refined = sample_ecc(scene, template, matrix, criteria)
+        except cv2.error:
+            refined = None
+        if refined is not None:
+            return refined
+    try:
+        _, refined = cv2.findTransformECC(
+            template, scene, matrix.astype(np.float32), cv2.MOTION_HOMOGRAPHY, criteria, None, 5
+        )
+    except cv2.error:
+        return matrix
+    return refined.astype(np.float64)
+
+
+def _rule_frames(gray):
+    """Intersections of four long printed rules enclosing a cell, clockwise from its top left."""
+    ink = cv2.adaptiveThreshold(
+        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 9
+    )
+    contours = cv2.findContours(ink, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]
+    frames = []
+    for contour in sorted(contours, key=cv2.contourArea, reverse=True):
+        if cv2.contourArea(contour) < gray.size * 0.01:
+            break
+        quad = cv2.approxPolyDP(contour, 0.012 * cv2.arcLength(contour, True), True)
+        if len(quad) != 4 or not cv2.isContourConvex(quad):
+            continue
+        points = quad[:, 0].astype(np.float32)
+        if cv2.contourArea(points, oriented=True) < 0:
+            points = points[::-1]
+        points = np.roll(points, -np.argmin(points.sum(axis=1)), axis=0)
+        if np.linalg.norm(points - np.roll(points, 1, axis=0), axis=1).min() < 15:
+            continue
+        frames.append(points)
+        if len(frames) == 4:
+            break
+    return frames
+
+
+def _print_contrast(gray):
+    # A defocused or motion-blurred rule can be light grey throughout. Measure
+    # its contrast against nearby paper after smoothing sensor noise.
+    smooth = cv2.GaussianBlur(gray, (0, 0), 1.4)
+    return cv2.subtract(cv2.GaussianBlur(smooth, (0, 0), 6), smooth, dtype=cv2.CV_16S)
+
+
+def _rule_homography(image, template):
+    image_frames = _rule_frames(image)
+    if not image_frames:
+        return None
+    # Rank cell correspondences on printing across the form; identical cells
+    # on their own cannot tell which candidate column they belong to.
+    y, x = np.nonzero(_print_contrast(template) > 24)
+    if len(x) < 40:
+        return None
+    step = max(1, len(x) // 4000)
+    points = np.float32(np.column_stack((x[::step], y[::step]))).reshape(-1, 1, 2)
+    near = cv2.dilate(_print_contrast(image), np.ones((5, 5), np.uint8))
+    best_score, best = 0, None
+    for source in _rule_frames(template):
+        for target in image_frames:
+            matrix = cv2.getPerspectiveTransform(source, target)
+            coords = cv2.perspectiveTransform(points, matrix).reshape(-1, 2)
+            xx, yy = np.rint(coords).astype(np.int64).T
+            inside = (
+                (xx >= 0) & (xx < image.shape[1]) & (yy >= 0) & (yy < image.shape[0])
+            )
+            score = np.count_nonzero(near[yy[inside], xx[inside]] > 16)
+            if score > best_score:
+                best_score, best = score, matrix
+    return best
+
+
+def _contrast_agreement(reference, observed, visible):
+    """Bidirectional printed-ridge coverage on the observed part of the form."""
+
+    def ink_level(contrast):
+        sample = contrast[::4, ::4][visible[::4, ::4]]
+        if not sample.size:
+            return 24
+        # Median absolute deviation estimates noise on the paper. High-gain
+        # cameras need stronger evidence before a fluctuation counts as print.
+        deviation = np.median(np.abs(sample - np.median(sample)))
+        return max(24, 4 * 1.4826 * deviation)
+
+    ref_level, obs_level = ink_level(reference), ink_level(observed)
+    scores = []
+    for expected, actual, level, other_level in (
+        (reference, observed, ref_level, obs_level),
+        (observed, reference, obs_level, ref_level),
+    ):
+        strong = expected > level
+        count = np.count_nonzero(strong)
+        strong &= visible
+        seen = np.count_nonzero(strong)
+        if seen < max(40, count * 0.25):
+            return 0.0
+        near = cv2.dilate(actual, np.ones((5, 5), np.uint8)) > other_level * (2 / 3)
+        scores.append(np.count_nonzero(strong & near) / seen)
+    return min(scores)
+
+
+class _RegistrationPlane:
+    """One preprocessed image pair and its starting estimates for both ECC passes."""
+
+    def __init__(self, image, template):
+        self.image, self.template = image, template
+        self.small_image, self.image_scale = _scaled(image)
+        self.small_template, self.template_scale = _scaled(template)
+        self._seeds = {}
+
+    def seed(self, estimate):
+        if estimate not in self._seeds:
+            self._seeds[estimate] = estimate(self.small_image, self.small_template)
+        return self._seeds[estimate]
+
+    def refine(self, start, sample_ecc):
+        small = _refine_ecc(self.small_image, self.small_template, start, sample_ecc)
+        to_image = np.diag([1 / self.image_scale, 1 / self.image_scale, 1.0])
+        to_small = np.diag([self.template_scale, self.template_scale, 1.0])
+        return to_image @ small @ to_small
+
+    @cached_property
+    def print_contrast(self):
+        return _print_contrast(self.template)
+
+
+def _inside_camera(matrix, template_size, image_size):
+    w, h = template_size
+    corners = np.float32([[(0, 0), (w - 1, 0), (w - 1, h - 1), (0, h - 1)]])
+    projected = cv2.perspectiveTransform(corners, matrix)
+    return (cv2.isContourConvex(projected) and cv2.contourArea(projected, oriented=True) > 0
+            and np.all(projected >= 1) and np.all(projected <= np.array(image_size) - 2))
+
+
+def project_points(points, matrix, offsets=None):
+    """Map a grid of template coordinates into the original camera image."""
+    if offsets is not None:
+        points = np.asarray(points, np.float32)
+        points = points + cv2.remap(offsets, points / _MESH_STEP, None, cv2.INTER_LINEAR,
+                                    borderMode=cv2.BORDER_REPLICATE)
+    return cv2.perspectiveTransform(points, matrix)
+
+
+def _print_distance(gray):
+    # A narrow band around each printed stroke gives thin rules a gradient
+    # on both sides, even when the photographed rule is several pixels away.
+    paper = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)[1]
+    distance = cv2.distanceTransform(paper, cv2.DIST_L2, 5)
+    return (np.minimum(distance, 6) * (255 / 6)).astype(np.uint8)
+
+
+def _refine_paper_warp(rgb, template, planar, zones, min_score):
+    h, w = template.shape[:2]
+    if min(h, w) < 64:
+        return planar
+    flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+    page = cv2.warpPerspective(rgb, planar.matrix, (w, h), flags=flags, borderValue=(255, 255, 255))
+    # A color template may have been printed in grayscale. Keep its portrait
+    # detail in both versions; suppress added red ink elsewhere on the page.
+    printed_red = cv2.dilate(red_ink(template)[0], np.ones((11, 11), np.uint8))
+
+    def neutral_print(image):
+        gray = _luminance(image)
+        gray[(red_ink(image)[0] != 0) & (printed_red == 0)] = 255
+        return gray
+
+    reference = _luminance(template)
+    solver = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    solver.setFinestScale(1)
+    print_band = _print_distance(reference)
+    flow = solver.calc(print_band, _print_distance(neutral_print(page)), None)
+    # Unprinted interiors have no motion evidence. Interpolate their geometry
+    # from the surrounding print so the shape of an added seal is preserved.
+    support = (print_band < 255).astype(np.float32)
+
+    def mesh_average(values):
+        return cv2.GaussianBlur(values, (0, 0), _MESH_STEP)[::_MESH_STEP, ::_MESH_STEP]
+
+    weights = mesh_average(support)
+    missing = (weights < .08).astype(np.uint8)
+    if missing.all():
+        return planar
+    offsets = mesh_average(flow * support[..., None]) / np.maximum(weights[..., None], .01)
+    offsets = cv2.merge([cv2.inpaint(axis, missing, 3, cv2.INPAINT_NS) for axis in cv2.split(offsets)])
+    if not np.isfinite(offsets).all() or np.abs(offsets).max() > .05 * min(h, w):
+        return planar
+
+    # Check the Jacobian at all four corners of every bilinear mesh cell.
+    # Reject folds or severe pinching that could hide a stroke.
+    dx = np.diff(offsets, axis=1) / _MESH_STEP + (1, 0)
+    dy = np.diff(offsets, axis=0) / _MESH_STEP + (0, 1)
+    for horizontal in (dx[:-1], dx[1:]):
+        for vertical in (dy[:, :-1], dy[:, 1:]):
+            area = horizontal[..., 0] * vertical[..., 1] - horizontal[..., 1] * vertical[..., 0]
+            if area.min() < .12 or area.max() > 3:
+                return planar
+
+    y, x = np.indices((h, w), dtype=np.float32)
+    camera = project_points(np.dstack((x, y)), planar.matrix, offsets)
+    visible = ((camera[..., 0] >= 0) & (camera[..., 0] <= rgb.shape[1] - 1)
+               & (camera[..., 1] >= 0) & (camera[..., 1] <= rgb.shape[0] - 1))
+    if not np.all(visible if zones is None else visible[zones != 0]):
+        return planar
+    corrected = cv2.remap(rgb, camera, None, cv2.INTER_LINEAR, borderValue=(255, 255, 255))
+    score = _contrast_agreement(_print_contrast(reference), _print_contrast(neutral_print(corrected)), visible)
+    if score < max(.97, min_score, planar.score + .02):
+        return planar
+    return Alignment(Image.fromarray(corrected), planar.matrix, score,
+                     f"已依局部印刷框線校正，框線吻合 {score:.0%}。", offsets=offsets)
+
+
+def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None):
+    """Warp a scanned ballot into the template's pixel grid.
+
+    Uses ORB feature matching (robust to large shifts, rotation and scale)
+    followed by ECC refinement (sub-pixel), on lighting-flattened grey images
+    with red ink removed so the votes themselves do not steer the fit. The
+    scan must cover every nonzero zone pixel (the whole template if omitted).
+    """
+    rgb = np.asarray(image.convert("RGB"))
+    if zones is not None and zones.shape != (template.height, template.width):
+        raise ValueError("分區遮罩與空白票樣的像素尺寸須相同。")
+    pixels = (template if template.mode == "RGB" else template.convert("RGB")).tobytes()
+    flat_image = flatten_paper(rgb)
+    flat_template = _template_plane(template.size, pixels)
+    if image.size == template.size:
+        # Most scans from a fixed scanner are already registered: keep the
+        # original pixels (no resampling blur) when the printing lines up.
+        score = edge_agreement(flat_template, flat_image, tolerance=1)
+        if (
+            score >= max(0.99, min_score)
+            and edge_agreement(flat_image, flat_template) >= min_score
+        ):
+            return Alignment(
+                image.convert("RGB"),
+                np.eye(3),
+                score,
+                f"影像已與空白票樣對齊，印刷框線吻合 {score:.0%}。",
+            )
+    flat = _RegistrationPlane(flat_image, flat_template)
+
+    @lru_cache(maxsize=1)
+    def luminance_plane():
+        return _RegistrationPlane(_luminance(rgb), _template_plane(template.size, pixels, luminance=True))
+
+    used_sampling = False
+
+    def sample(scene, reference, matrix, criteria):
+        nonlocal used_sampling
+        # Use dense ECC directly when the seed already puts the page at the frame edge.
+        if not _inside_camera(matrix, reference.shape[::-1], scene.shape[::-1]):
+            return None
+        refined = _sampled_ecc(scene, reference, matrix, criteria)
+        if refined is not None:
+            used_sampling = True
+        return refined
+
+    result = _align_once(rgb, flat, luminance_plane, min_score, zones, sample)
+    if used_sampling and not (result.ok and result.score >= min(1.0, min_score + .01)
+                              and _inside_camera(result.matrix, template.size, image.size)):
+        # Recheck uncertain sampled fits from the original seeds.
+        result = _align_once(rgb, flat, luminance_plane, min_score, zones, None)
+    # Only refine an identifiable, imperfect planar fit. Clipped photographs
+    # and unrelated forms must not acquire a new candidate area by warping.
+    if result.matrix is not None and not result.incomplete and .75 <= result.score < .97:
+        reference = np.frombuffer(pixels, np.uint8).reshape(template.height, template.width, 3)
+        return _refine_paper_warp(rgb, reference, result, zones, min_score)
+    return result
+
+
+def _align_once(rgb, flat, luminance_plane, min_score, zones, sample_ecc):
+    h, w = flat.template.shape
+    same_size = rgb.shape[:2] == (h, w)
+    candidates = []
+    if same_size:
+        candidates.append(np.eye(3))
+    found = flat.seed(_feature_homography)
+    if found is not None:
+        candidates.append(found)
+    corners = np.float32([(0, 0), (w, 0), (w, h), (0, h)]).reshape(-1, 1, 2)
+    best = Alignment(None, None, 0.0, "")
+    for start in candidates:
+        matrix = flat.refine(start, sample_ecc)
+        matrix /= matrix[2, 2]
+        moved = cv2.perspectiveTransform(corners, matrix).reshape(
+            -1, 2
+        ) - corners.reshape(-1, 2)
+        if same_size and np.abs(moved).max() < 0.5:
+            # Already registered: keep original pixels (no resampling blur).
+            aligned, matrix = rgb, np.eye(3)
+        else:
+            aligned = cv2.warpPerspective(
+                rgb,
+                matrix,
+                (w, h),
+                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(255, 255, 255),
+            )
+        flat_aligned = flatten_paper(aligned)
+        score = min(
+            edge_agreement(flat.template, flat_aligned),
+            edge_agreement(flat_aligned, flat.template),
+        )
+        if score > best.score:
+            best = Alignment(Image.fromarray(aligned), matrix, score, "")
+        if score >= 0.97:
+            break
+    if best.score < max(0.97, min_score) or best.matrix is None:
+        # A warm cast can flag most of the paper as red. Recover geometry from
+        # median-filtered luminance, including printed frame corners on forms
+        # with too little distinct texture for feature matching.
+        gray_plane = luminance_plane()
+        flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+
+        def verify(matrix):
+            gray = cv2.warpPerspective(
+                gray_plane.image, matrix, (w, h), flags=flags, borderValue=255
+            )
+            coverage = cv2.warpPerspective(
+                np.full(gray_plane.image.shape, 255, np.uint8),
+                matrix,
+                (w, h),
+                flags=flags,
+                borderValue=0,
+            )
+            return _contrast_agreement(
+                gray_plane.print_contrast, _print_contrast(gray), coverage == 255
+            )
+
+        if best.matrix is not None:
+            best = Alignment(best.image, best.matrix, verify(best.matrix), "")
+        for estimate in (_rule_homography, _feature_homography):
+            if best.score >= max(0.97, min_score):
+                break
+            start = gray_plane.seed(estimate)
+            if start is None:
+                continue
+            matrix = gray_plane.refine(start, sample_ecc)
+            projected = cv2.perspectiveTransform(corners, matrix)
+            if (
+                not cv2.isContourConvex(projected)
+                or cv2.contourArea(projected, oriented=True) <= 0
+            ):
+                continue
+            score = verify(matrix)
+            if score > best.score:
+                aligned = cv2.warpPerspective(
+                    rgb, matrix, (w, h), flags=flags, borderValue=(255, 255, 255)
+                )
+                best = Alignment(Image.fromarray(aligned), matrix, score, "")
+    if best.matrix is None or best.score < min_score:
+        return Alignment(None, best.matrix, best.score,
+                         f"對齊後框線只吻合 {best.score:.0%}（需 {min_score:.0%}），可能不是同版選票或影像變形過大。")
+    # Warp source coverage with the same interpolation as the scan to find border fill.
+    coverage = cv2.warpPerspective(np.full(rgb.shape[:2], 255, np.uint8), best.matrix, (w, h),
+                                   flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=0)
+    missing = coverage < 255
+    if zones is not None:
+        missing &= zones != 0
+    if missing.any():
+        return Alignment(None, best.matrix, best.score, "掃描範圍未涵蓋完整判讀區域，請人工複核。", incomplete=True)
+    return Alignment(best.image, best.matrix, best.score, f"已對齊空白票樣，印刷框線吻合 {best.score:.0%}。")
+
+
+def _glare_between_rules(brightness, white, paper, zones, side):
+    # A small saturated spot can hide a whole impression between two intact
+    # rules. Look for a stamp-sized white plateau surrounded by darker paper.
+    plateau = paper & (brightness >= .985 * white)
+    radius = cv2.distanceTransform(plateau.astype(np.uint8), cv2.DIST_L2, 5)
+    centres = (zones != 0) & (radius > .20 * side)
+    if not centres.any():
+        return None
+
+    def ring_sum(values):
+        plane = values.astype(np.float32)
+        outer = cv2.boxFilter(plane, -1, (side * 2 + 1,) * 2, normalize=False)
+        inner = cv2.boxFilter(plane, -1, (side, side), normalize=False)
+        return outer - inner
+
+    count = ring_sum(paper)
+    dim = ring_sum(paper & (brightness < .89 * white))
+    centres &= (count > side**2) & (dim > .80 * count)
+    if centres.any():
+        point = np.unravel_index(np.where(centres, radius, 0).argmax(), zones.shape)
+        return Retake(RetakeCode.GLARE.value, f"第 {zones[point]} 欄附近有大片反光，可能遮住印跡。請避開反光後重拍。")
+    return None
+
+
+def capture_issue(alignment: Alignment, layout: Layout) -> Retake | None:
+    """Decide whether a registered photo has enough information for a vote reading."""
+    if alignment.incomplete:
+        return Retake(RetakeCode.INCOMPLETE.value, "候選人欄位未完整入鏡。請將整張票放入畫面後重拍。")
+    if not alignment.ok:
+        return Retake(RetakeCode.ALIGN_FAILED.value, "請確認版型相符，將鏡頭對正整張票後重拍。")
+
+    rgb = np.asarray(alignment.image)
+    ref = np.asarray(layout.template)
+    paper = ref.min(axis=2) > 235
+    zone_paper = paper & (layout.labels != 0)
+    if not zone_paper.any():
+        return None
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    brightness = cv2.medianBlur(gray, 3)
+    # Camera exposure and white balance can move a clipped plateau below 255.
+    white = np.percentile(brightness[zone_paper], 99.9)
+    reference_gray = cv2.cvtColor(ref, cv2.COLOR_RGB2GRAY)
+    # Inspect an area about a stamp wide, including printing next to the
+    # candidate zone. Intact black rules distinguish bright stock from flare.
+    side = max(15, min(paper.shape) // 8) | 1
+    dark = (reference_gray < 64).astype(np.uint8)
+    # Use long rules as witnesses. Different names or photographs on a form
+    # can change the text pixels while leaving both the rails and exposure intact.
+    length = max(5, side // 2)
+    horizontal = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((1, length), np.uint8))
+    vertical = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((length, 1), np.uint8))
+    printed = (horizontal | vertical) != 0
+
+    def window_sum(values):
+        return cv2.boxFilter(values.astype(np.float32), -1, (side, side), normalize=False)
+
+    paper_count = window_sum(paper)
+    ink_count = window_sum(printed)
+    # A small contrast loss is meaningful only on a clipped plateau. Smooth
+    # white stock can be close to the white point without piling up there.
+    saturated = ((window_sum(paper & (brightness >= .99 * white)) >= .84 * paper_count)
+                 & (window_sum(paper & (gray >= white)) >= .5 * paper_count))
+    bright = window_sum(paper & (brightness >= .94 * white)) >= .84 * paper_count
+    supported = (layout.labels != 0) & (paper_count > .45 * side**2) & (ink_count > .01 * side**2)
+    if not np.any(supported & bright):
+        return _glare_between_rules(brightness, white, paper, layout.labels, side)
+    # Allow one pixel of registration error at printed edges.
+    darkest = cv2.erode(gray, np.ones((3, 3), np.uint8))
+    rule_level = window_sum(darkest * printed) / np.maximum(1, ink_count)
+    paper_level = window_sum(brightness * paper) / np.maximum(1, paper_count)
+    contrast = 1 - rule_level / np.maximum(1, paper_level)
+    # Uniform blur softens rules across the page. A flare reduces contrast
+    # locally compared with the other rules in this same photograph.
+    typical = np.median(contrast[supported])
+    loss = typical - contrast
+    # Sensor noise can dither the clipped plateau. Require stronger print loss there.
+    # Absolute contrast also catches a flare covering most of the comparison rules.
+    # A curved rule may sit a few pixels away from its template position.
+    # Look for surviving nearby ink before declaring a bright rule erased.
+    nearby = cv2.erode(gray, np.ones((7, 7), np.uint8))
+    nearby_level = window_sum(nearby * printed) / np.maximum(1, ink_count)
+    nearby_contrast = 1 - nearby_level / np.maximum(1, paper_level)
+    erased = bright & (nearby_contrast < np.maximum(.18, .30 * typical))
+    affected = supported & ((saturated & (loss >= .10)) | erased)
+    if not affected.any():
+        return _glare_between_rules(brightness, white, paper, layout.labels, side)
+    # A window can straddle columns. Report the column with the widest affected area.
+    column = np.bincount(layout.labels[affected]).argmax()
+    return Retake(RetakeCode.GLARE.value, f"第 {column} 欄附近局部過曝，印刷線條對比不足。請避開反光後重拍。")

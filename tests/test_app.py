@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from app import BallotPanel, main
-from photo_quality import load_photo
+from models import load_photo
 from tests.helpers import BLANK_TEMPLATE, NAMES, new_test_root, wait_for_ballot, wait_for_tk
 
 
@@ -59,7 +59,7 @@ class BallotPanelTests(unittest.TestCase):
             return []
 
         with patch("app.filedialog.askopenfilename", return_value=str(BLANK_TEMPLATE)), \
-             patch("app.find_marks", side_effect=slow_find_marks):
+             patch("ballot_service.find_marks", side_effect=slow_find_marks):
             panel.open_file()
             wait_for_tk(panel, started.is_set)
             try:
@@ -87,7 +87,7 @@ class BallotPanelTests(unittest.TestCase):
                 raise OSError("old request failed")
             return load_photo(path)
 
-        with patch("app.load_photo", side_effect=load_in_order), patch("app.messagebox.showerror") as error:
+        with patch("ballot_service.load_photo", side_effect=load_in_order), patch("app.messagebox.showerror") as error:
             panel.load(Path("first.jpg"))
             try:
                 wait_for_tk(panel, started.is_set)
@@ -127,7 +127,7 @@ class BallotPanelTests(unittest.TestCase):
             finished.set()
             raise OSError("after close")
 
-        with patch("app.load_photo", side_effect=slow_decode), patch("app.messagebox.showerror") as error:
+        with patch("ballot_service.load_photo", side_effect=slow_decode), patch("app.messagebox.showerror") as error:
             panel.load(Path("closing.jpg"))
             try:
                 wait_for_tk(panel, started.is_set)

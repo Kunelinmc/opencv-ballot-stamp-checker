@@ -14,12 +14,14 @@ dependencies = [
 
 [tool.hatch.build.targets.wheel]
 only-include = [
+    "models.py",
+    "alignment.py",
+    "layout.py",
     "detect.py",
-    "photo_quality.py",
+    "ballot_service.py",
+    "ballot_canvas.py",
     "app.py",
     "webcam.py",
-    "make_layout.py",
-    "evaluate_samples.py",
     "assets/ballot-blank.png",
     "assets/ballot-layout.json",
     "assets/ballot-zones.png",

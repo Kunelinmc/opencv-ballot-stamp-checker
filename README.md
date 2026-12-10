@@ -29,7 +29,7 @@ python -m pip install .
 python app.py
 ```
 
-在視窗按「開啟影像」或 Ctrl+O 載入選票，macOS 也可使用 Command+O。Windows 完成安裝後也可雙擊 `start.cmd`，它會優先使用專案的 `.venv`。
+在視窗按「開啟影像…」或 Ctrl+O 載入選票，macOS 也可使用 Command+O。Windows 完成安裝後也可雙擊 `start.cmd`，它會優先使用專案的 `.venv`。
 
 ### 用 Webcam 拍攝
 
@@ -41,10 +41,10 @@ python app.py
 
 ## 判讀選票
 
-1. 按「開啟影像」載入自己的選票，或按「Webcam 拍攝…」取得影像。
+1. 按「開啟影像…」載入自己的選票，或按「Webcam 拍攝…」取得影像。
 2. 畫布預設顯示完整原圖，保留拍攝角度、背景和色彩。勾選「顯示辨識框」可查看印跡與分區輪廓，包括遮罩中的孔洞及分離區域。
 3. 確認版型名單與票面順序一致後，按「名單相符，確認判讀」。若名單不同，請載入相符的分區遮罩，再重新開啟影像。
-4. 點「逐枚章型比對」清單可定位個別印跡。影像對齊成功後，程式會自動比對版型的空白票樣，檢查新增的深色或藍色印跡。無法對齊版型時，仍可按「比對空白票樣」選取與原圖同版、同尺寸且已對齊的空白影像。
+4. 點「逐枚章型比對」清單可定位個別印跡。影像對齊成功後，程式會自動比對版型的空白票樣，檢查新增的深色或藍色印跡。無法對齊版型時，仍可按「比對空白票樣…」選取與原圖同版、同尺寸且已對齊的空白影像。
 
 「官方圈選章圖樣相符」只描述影像外觀。實體工具來源與正式票效仍須由選務人員核實。規則依據可參閱[中選會認定圖例](https://info.cec.gov.tw/vote2026/static/file/fb2c5ff658f6446b84b6b9479dd69da3.pdf)及[《公職人員選舉罷免法》第 64 條](https://law.moj.gov.tw/LawClass/LawSingle.aspx?flno=64&pcode=D0020010)。
 
@@ -62,25 +62,11 @@ python app.py
 2. **核對名單**。候選人姓名與欄位來自版型設定。核對名單後，程式才會顯示候選人歸屬。
 3. **逐像素歸屬**。攝影影像先用附近未印刷的紙張估計光照、色偏和雜訊，再比對紅色與深色筆畫。統計每枚印跡的印泥像素落在各分區的比例。單一候選人區佔 60% 以上，且其他候選人區各自低於 2% 時，才歸屬該候選人。其餘情況交由人工複核。
 
-用新的空白票樣建立版型時，可先產生遮罩初稿，再依需要用影像編輯軟體修改。修改時須關閉反鋸齒或柔邊筆刷，並存成 PNG；遮罩出現指定顏色以外的像素時，程式會拒絕載入。
-
-```sh
-python make_layout.py assets/ballot-blank.png assets/ballot-layout.json "1 林甲辰" "2 陳乙安" "3 吳丙禾"
-```
-
-## 批次評測
-
-批次評測需自備選票影像和標註。使用時請建立 `assets/samples/`，放入影像並新增 `cases.json`。清單中的 `layout` 是相對於該目錄的版型路徑，`columns` 是依票面順序排列的候選人代號。`cases` 和 `webcam_cases` 分別列出基準與拍攝案例，每筆包含 `file`、`scenario`、`status`、`candidates` 和 `marks`。每枚印跡以 `kind` 和 `columns` 標註。
-
-```sh
-python evaluate_samples.py
-python evaluate_samples.py --webcam
-python evaluate_samples.py --auto-columns
-```
+用影像編輯軟體繪製或修改分區遮罩時，須關閉反鋸齒或柔邊筆刷，並存成 PNG；遮罩出現指定顏色以外的像素時，程式會拒絕載入。
 
 ## 修改與測試
 
-主視窗與影像操作在 `app.py`。選票印跡偵測、章型比對、分區遮罩、影像對齊與票別判讀在 `detect.py`。
+程式依職責分為資料模型與讀圖（`models.py`）、影像前處理、對齊與拍攝品質檢查（`alignment.py`）、版型與分區遮罩（`layout.py`）、印跡偵測與計票規則（`detect.py`）、辨識與複核服務（`ballot_service.py`）、互動畫布（`ballot_canvas.py`）、Webcam 拍攝對話框（`webcam.py`）與主視窗（`app.py`）。
 
 ```sh
 python -m unittest discover -v
