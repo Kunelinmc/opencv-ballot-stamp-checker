@@ -2,6 +2,7 @@ from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Thread
+from time import perf_counter
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 import webbrowser
@@ -34,11 +35,12 @@ COLORS = {
 
 def run_image_job(work, results):
     # Only the Tk thread owns widgets and completion callbacks.
+    started = perf_counter()
     try:
         result = work()
     except Exception as error:
         result = error.with_traceback(None)
-    results.put(result)
+    results.put((result, perf_counter() - started))
 
 
 class _JobRunner:
@@ -69,7 +71,7 @@ class _JobRunner:
 
     def _poll(self, apply, error_title):
         try:
-            result = self._results.get_nowait()
+            result, elapsed_seconds = self._results.get_nowait()
         except Empty:
             self._timer = self._widget.after(25, self._poll, apply, error_title)
             return
@@ -78,7 +80,7 @@ class _JobRunner:
             job, self._next_job = self._next_job, None
             self._start(*job)
             return
-        self._on_done(result, apply, error_title)
+        self._on_done(result, elapsed_seconds, apply, error_title)
 
     def cancel(self):
         if self._timer is not None:
@@ -210,7 +212,12 @@ class BallotPanel(tk.Frame):
         self.install_image(path)
 
     def build_controls(self, parent):
-        self.label(parent, "圈選位置初判", 10, MUTED)
+        heading = tk.Frame(parent, bg=PAPER)
+        heading.pack(fill="x")
+        self.elapsed = tk.StringVar(self)
+        tk.Label(heading, textvariable=self.elapsed, bg=PAPER, fg=MUTED,
+                 font=(self.font_family, 9)).pack(side="right")
+        self.label(heading, "圈選位置初判", 10, MUTED)
         self.loading_label = tk.Label(parent, bg=PAPER, fg=TEAL, anchor="w", wraplength=305)
         self.status_label = self.label(parent, self.state, 21, TEXT, bold=True)
         self.label(parent, self.metrics, 13, TEXT, bold=True, wrap=305)
@@ -261,11 +268,12 @@ class BallotPanel(tk.Frame):
         self.blank_button.configure(state="disabled")
         self._jobs.submit(work, apply, error_title)
 
-    def _finish_job(self, result, apply, error_title):
+    def _finish_job(self, result, elapsed_seconds, apply, error_title):
         self.loading_label.pack_forget()
         self.confirm_button.configure(state="normal")
         if not isinstance(result, Exception):
             apply(result)
+            self.elapsed.set(f"本次辨識耗時：{elapsed_seconds:.2f} 秒")
         manual_blank = can_compare_blank(self.image, self.active_layout, self.retake)
         self.blank_button.configure(state="normal" if manual_blank else "disabled")
         if isinstance(result, Exception):

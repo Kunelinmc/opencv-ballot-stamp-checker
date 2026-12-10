@@ -104,8 +104,11 @@ class BallotPanelTests(unittest.TestCase):
 
     def test_failed_load_preserves_the_displayed_ballot_and_allows_retry(self):
         panel = self.window
-        panel.install_image("ballot.png", panel.layout.template)
-        wait_for_ballot(panel)
+        self.assertEqual(panel.elapsed.get(), "")
+        with patch("app.perf_counter", side_effect=[10.0, 11.25]):
+            panel.install_image("ballot.png", panel.layout.template)
+            wait_for_ballot(panel)
+        self.assertEqual(panel.elapsed.get(), "本次辨識耗時：1.25 秒")
         previous = panel.source_image
         with tempfile.TemporaryDirectory() as folder, patch("app.messagebox.showerror") as error:
             panel.load(Path(folder) / "missing.jpg")
@@ -113,9 +116,12 @@ class BallotPanelTests(unittest.TestCase):
         error.assert_called_once()
         self.assertIs(panel.source_image, previous)
         self.assertEqual(panel.document_name.get(), "ballot.png")
-        panel.load(BLANK_TEMPLATE)
-        wait_for_ballot(panel)
+        self.assertEqual(panel.elapsed.get(), "本次辨識耗時：1.25 秒")
+        with patch("app.perf_counter", side_effect=[20.0, 20.5]):
+            panel.load(BLANK_TEMPLATE)
+            wait_for_ballot(panel)
         self.assertEqual(panel.document_name.get(), BLANK_TEMPLATE.name)
+        self.assertEqual(panel.elapsed.get(), "本次辨識耗時：0.50 秒")
 
     def test_destroy_with_recognition_in_flight_discards_callbacks(self):
         panel = self.window
