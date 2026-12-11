@@ -123,16 +123,21 @@ def _feature_homography(small_image, small_template):
     return matrix
 
 
+def _corner_shift(corners, before, after):
+    delta = cv2.perspectiveTransform(corners, after) - cv2.perspectiveTransform(corners, before)
+    return np.linalg.norm(delta, axis=-1).max()
+
+
 def _sampled_ecc(scene, template, matrix, criteria):
-    # Filter before sampling. (x, y) on this grid is exactly (2x, 2y) on the
-    # template, even for odd dimensions. The camera grid keeps its original scale.
-    sampled = cv2.GaussianBlur(template, (5, 5), 0)[::2, ::2].copy()
-    smooth_scene = cv2.GaussianBlur(scene, (5, 5), 0)
-    start = (matrix @ np.diag([2., 2., 1.])).astype(np.float32)
+    # Decimate both grids at pixel centres 0, 2, 4, ... even for odd dimensions.
+    sampled_template = cv2.GaussianBlur(template, (5, 5), 0)[::2, ::2].copy()
+    sampled_scene = cv2.GaussianBlur(scene, (5, 5), 0)[::2, ::2].copy()
+    down, up = np.diag([.5, .5, 1.]), np.diag([2., 2., 1.])
+    start = (down @ matrix @ up).astype(np.float32)
     _, coarse = cv2.findTransformECC(
-        sampled, smooth_scene, start, cv2.MOTION_HOMOGRAPHY, criteria, None, 1
+        sampled_template, sampled_scene, start, cv2.MOTION_HOMOGRAPHY, criteria, None, 1
     )
-    estimate = coarse @ np.diag([.5, .5, 1.])
+    estimate = up @ coarse @ down
     _, refined = cv2.findTransformECC(
         template, scene, estimate.astype(np.float32), cv2.MOTION_HOMOGRAPHY,
         (criteria[0], 2, criteria[2]), None, 5
@@ -141,9 +146,7 @@ def _sampled_ecc(scene, template, matrix, criteria):
     # can still move a distant candidate column by several camera pixels.
     h, w = template.shape
     corners = np.float32([[(0, 0), (w - 1, 0), (w - 1, h - 1), (0, h - 1)]])
-    before = cv2.perspectiveTransform(corners, estimate)
-    after = cv2.perspectiveTransform(corners, refined)
-    if np.isfinite(refined).all() and np.max(np.linalg.norm(after - before, axis=-1)) < .5:
+    if np.isfinite(refined).all() and _corner_shift(corners, estimate, refined) < .5:
         return refined.astype(np.float64)
     return None
 
@@ -591,18 +594,18 @@ def _align_page(rgb, template, min_score, zones, paper):
         return refined
 
     reference = np.frombuffer(pixels, np.uint8).reshape(template.height, template.width, 3)
-    tried_local = set()
+    local_results = {}
 
     def try_local(planar, *, allow_sampled=False):
-        # A sampled fit must pass the dense-retry decision on its planar score.
+        # Callers opt in to a sampled fit after checking its full-size printing and coverage.
         if used_sampling and not allow_sampled:
             return planar
         # A dense retry can recreate the same matrix. The score also affects acceptance.
         candidate = (planar.score, tuple(planar.matrix.flat))
-        if candidate in tried_local:
-            return planar
-        tried_local.add(candidate)
-        return _refine_paper_warp(rgb, reference, planar, zones, min_score, paper)
+        if candidate not in local_results:
+            result = _refine_paper_warp(rgb, reference, planar, zones, min_score, paper)
+            local_results[candidate] = result if result.offsets is not None else None
+        return local_results[candidate] or planar
 
     result = _align_once(rgb, flat, luminance_plane, min_score, zones, sample, try_local, paper)
     if used_sampling and not (result.ok and result.score >= min(1.0, min_score + .01)
@@ -681,11 +684,25 @@ def _align_once(rgb, flat, luminance_plane, min_score, zones, sample_ecc, try_lo
         if best.matrix is not None:
             score, visible = verify(best.matrix)
             best = Alignment(best.image, best.matrix, score, "")
-            # If a complete planar fit already explains the printing, test paper
-            # curvature before searching for another global homography.
-            if (max(.75, min_score) <= score < .97
+            # A marginal camera fit must reproduce the printing with a dense solve
+            # from the original seed before local paper curvature can explain it.
+            local = best
+            interior_photo = not same_size and _inside_camera(best.matrix, (w, h), rgb.shape[1::-1])
+            if (interior_photo and sample_ecc is not None
+                    and .75 <= score < min(.97, min_score + .01)):
+                matrix = flat.refine(found, None)
+                matrix /= matrix[2, 2]
+                interior_photo = (_inside_camera(matrix, (w, h), rgb.shape[1::-1])
+                                  and _corner_shift(corners, best.matrix, matrix) < 1.)
+                if interior_photo:
+                    local_score, visible = verify(matrix)
+                    local = Alignment(None, matrix, local_score, "")
+            # An identifiable, fully visible photo may try the same local
+            # correction used at the end of the search. Only a verified warp wins.
+            local_floor = .75 if interior_photo else max(.75, min_score)
+            if (local_floor <= local.score < .97
                     and np.all(visible if zones is None else visible[zones != 0])):
-                corrected = try_local(best)
+                corrected = try_local(local, allow_sampled=interior_photo)
                 if corrected.offsets is not None:
                     return corrected
         for estimate in (_rule_homography, _feature_homography):

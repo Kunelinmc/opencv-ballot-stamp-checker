@@ -79,7 +79,7 @@ class AlignmentTests(unittest.TestCase):
         self.assertIsNone(mask)
         self.assertIs(rgb, scene)
 
-    def test_ecc_samples_odd_template_and_preserves_camera_coordinates(self):
+    def test_ecc_samples_both_odd_grids_and_preserves_camera_coordinates(self):
         template = cv2.resize(np.asarray(self.layout.template.convert("L")), (435, 313))
         truth = np.float64([[1.04, .08, 11], [-.035, .99, 24], [.0001, -.00005, 1]])
         photo = cv2.warpPerspective(template, truth, (481, 351), borderValue=255)
@@ -92,11 +92,37 @@ class AlignmentTests(unittest.TestCase):
                 (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 50, 1e-5),
             )
         grids = [(c.args[0].shape, c.args[1].shape) for c in solve.call_args_list]
-        self.assertEqual(grids[0], ((157, 218), photo.shape))
+        self.assertEqual(grids[0], ((157, 218), (176, 241)))
         self.assertIn((template.shape, photo.shape), grids)
         corners = np.float32([[(0, 0), (434, 0), (434, 312), (0, 312)]])
         error = cv2.perspectiveTransform(corners, result) - cv2.perspectiveTransform(corners, truth)
         self.assertLess(np.linalg.norm(error, axis=-1).max(), .5)
+
+    def test_curved_photo_maps_zone_boundaries_and_rejects_clipped_zone(self):
+        template = self.layout.template.resize((608, 378))
+        zones = cv2.resize(self.layout.labels, template.size, interpolation=cv2.INTER_NEAREST)
+
+        def bend(y):
+            return 7 * np.sin(2 * np.pi * y / (template.height - 1))
+
+        y, x = np.indices(zones.shape, dtype=np.float32)
+        curved = cv2.remap(np.asarray(template), x - bend(y), y, cv2.INTER_LINEAR,
+                           borderMode=cv2.BORDER_REPLICATE)
+        photo, camera = photograph(Image.fromarray(curved),
+                                   [(97, 85), (1115, 60), (1030, 730), (148, 711)], (1231, 803))
+        fit = align_to_template(photo, template, zones=zones)
+        self.assertTrue(fit.ok, fit.message)
+        contours, _ = cv2.findContours(np.uint8(zones != 0), cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+        points = np.concatenate(contours).astype(np.float32)
+        bent = points.copy()
+        bent[..., 0] += bend(points[..., 1])
+        observed = alignment.project_points(points, fit.matrix, fit.offsets)
+        expected = cv2.perspectiveTransform(bent, camera)
+        self.assertLess(np.linalg.norm(observed - expected, axis=-1).max(), 4)
+
+        clipped = align_to_template(photo.crop((0, 0, 760, photo.height)), template, zones=zones)
+        self.assertFalse(clipped.ok)
+        self.assertTrue(clipped.incomplete, clipped.message)
 
     def test_strong_ecc_seed_uses_original_dense_solve(self):
         template = cv2.resize(np.asarray(self.layout.template.convert("L")), (451, 321))
