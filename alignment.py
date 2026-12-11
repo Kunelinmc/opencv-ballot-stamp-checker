@@ -158,7 +158,12 @@ def _seed_correlation(scene, template, matrix):
     return cv2.computeECC(sample, observed)
 
 
-def _refine_ecc(small_image, small_template, matrix, sample_ecc=_sampled_ecc):
+def _refine_ecc(small_image, small_template, matrix, sample_ecc=_sampled_ecc, *, dense_results=None):
+    # The dense retry uses this same image pair, seed and stopping criteria.
+    dense_start = matrix.astype(np.float32)
+    key = dense_start.tobytes()
+    if dense_results is not None and key in dense_results:
+        return dense_results[key]
     criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 50, 1e-5)
     template = cv2.GaussianBlur(small_template, (5, 5), 0).astype(np.float32)
     scene = cv2.GaussianBlur(small_image, (5, 5), 0).astype(np.float32)
@@ -174,11 +179,14 @@ def _refine_ecc(small_image, small_template, matrix, sample_ecc=_sampled_ecc):
             return refined
     try:
         _, refined = cv2.findTransformECC(
-            template, scene, matrix.astype(np.float32), cv2.MOTION_HOMOGRAPHY, criteria, None, 5
+            template, scene, dense_start, cv2.MOTION_HOMOGRAPHY, criteria, None, 5
         )
     except cv2.error:
         return matrix
-    return refined.astype(np.float64)
+    refined = refined.astype(np.float64)
+    if dense_results is not None:
+        dense_results[key] = refined
+    return refined
 
 
 def _rule_frames(gray):
@@ -225,9 +233,12 @@ def _rule_homography(image, template):
     step = max(1, len(x) // 4000)
     points = np.float32(np.column_stack((x[::step], y[::step]))).reshape(-1, 1, 2)
     near = cv2.dilate(_print_contrast(image), np.ones((5, 5), np.uint8))
+    # Both contours have the same winding, but the camera's top-left corner
+    # can correspond to any of the four template corners after rotation.
+    targets = [np.roll(frame, shift, axis=0) for frame in image_frames for shift in range(4)]
     best_score, best = 0, None
     for source in _rule_frames(template):
-        for target in image_frames:
+        for target in targets:
             matrix = cv2.getPerspectiveTransform(source, target)
             coords = cv2.perspectiveTransform(points, matrix).reshape(-1, 2)
             xx, yy = np.rint(coords).astype(np.int64).T
@@ -277,6 +288,7 @@ class _RegistrationPlane:
         self.small_image, self.image_scale = _scaled(image)
         self.small_template, self.template_scale = _scaled(template)
         self._seeds = {}
+        self._dense_results = {}
 
     def seed(self, estimate):
         if estimate not in self._seeds:
@@ -284,7 +296,8 @@ class _RegistrationPlane:
         return self._seeds[estimate]
 
     def refine(self, start, sample_ecc):
-        small = _refine_ecc(self.small_image, self.small_template, start, sample_ecc)
+        small = _refine_ecc(self.small_image, self.small_template, start, sample_ecc,
+                            dense_results=self._dense_results)
         to_image = np.diag([1 / self.image_scale, 1 / self.image_scale, 1.0])
         to_small = np.diag([self.template_scale, self.template_scale, 1.0])
         return to_image @ small @ to_small
@@ -319,7 +332,23 @@ def _print_distance(gray):
     return (np.minimum(distance, 6) * (255 / 6)).astype(np.uint8)
 
 
-def _refine_paper_warp(rgb, template, planar, zones, min_score):
+def _printed_paper(visible, paper):
+    # The physical rim casts a narrow shadow. Exclude it only from print
+    # comparisons, in template pixels, independently of the zone coverage test.
+    if paper is None:
+        return visible
+    return cv2.erode(visible.astype(np.uint8), np.ones((7, 7), np.uint8)) != 0
+
+
+def _paper_covers(coverage, zones):
+    if zones is not None:
+        return np.all(coverage[zones != 0] == 255)
+    # With no zones the template runs right to the edge. Allow two template
+    # pixels for antialiasing of the physical rim; camera coverage is exact.
+    return np.all(cv2.dilate(coverage, np.ones((5, 5), np.uint8)) == 255)
+
+
+def _refine_paper_warp(rgb, template, planar, zones, min_score, paper=None):
     h, w = template.shape[:2]
     if min(h, w) < 64:
         return planar
@@ -371,12 +400,124 @@ def _refine_paper_warp(rgb, template, planar, zones, min_score):
                & (camera[..., 1] >= 0) & (camera[..., 1] <= rgb.shape[0] - 1))
     if not np.all(visible if zones is None else visible[zones != 0]):
         return planar
+    if paper is not None:
+        coverage = cv2.remap(paper, camera, None, cv2.INTER_LINEAR)
+        if not _paper_covers(coverage, zones):
+            return planar
+        visible &= coverage == 255
     corrected = cv2.remap(rgb, camera, None, cv2.INTER_LINEAR, borderValue=(255, 255, 255))
-    score = _contrast_agreement(_print_contrast(reference), _print_contrast(neutral_print(corrected)), visible)
+    score = _contrast_agreement(_print_contrast(reference), _print_contrast(neutral_print(corrected)),
+                                _printed_paper(visible, paper))
     if score < max(.97, min_score, planar.score + .02):
         return planar
     return Alignment(Image.fromarray(corrected), planar.matrix, score,
                      f"已依局部印刷框線校正，框線吻合 {score:.0%}。", offsets=offsets)
+
+
+def _keep_rim_ink(rgb, cleaned, mask, contour, small, desk):
+    # Ink touching the paper edge leaves a notch in the brightness contour.
+    # Examine only gaps bounded by the observed sheet. A mixed edge pixel
+    # lies between the local desk and paper in luminance and chroma.
+    hull = cv2.fillConvexPoly(np.zeros_like(mask), cv2.convexHull(contour), 255)
+    gaps = hull & cv2.bitwise_not(mask)
+    # A short break between two points on the rim can be a pen stroke even
+    # when its colour resembles the desk. Broad gaps can include curved edges.
+    _, _, width, height = cv2.boundingRect(contour)
+    short = np.zeros_like(mask)
+    for gap in cv2.findContours(gaps, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        if max(cv2.boundingRect(gap)[2:]) <= min(width, height) / 4:
+            cv2.drawContours(short, [gap], 0, 255, cv2.FILLED)
+    cv2.copyTo(rgb, short, cleaned)
+    y, x = np.nonzero(gaps & cv2.bitwise_not(short))
+    if not len(x):
+        return
+    colours = cv2.cvtColor(small, cv2.COLOR_RGB2YCrCb)
+    window = np.ones((31, 31), np.uint8)
+    low = cv2.erode(np.where(desk[..., None], colours, 255), window)
+    high = cv2.dilate(np.where(desk[..., None], colours, 0), window)
+    sy = y * small.shape[0] // mask.shape[0]
+    sx = x * small.shape[1] // mask.shape[1]
+    stock = cv2.cvtColor(cleaned[y, x][None], cv2.COLOR_RGB2YCrCb)[0]
+    observed = cv2.cvtColor(rgb[y, x][None], cv2.COLOR_RGB2YCrCb)[0].astype(np.int16)
+    lower = np.minimum(low[sy, sx], stock).astype(np.int16)
+    upper = np.maximum(high[sy, sx], stock).astype(np.int16)
+    ink = np.any((observed < lower - 18) | (observed > upper + 18), axis=1)
+    cleaned[y[ink], x[ink]] = rgb[y[ink], x[ink]]
+
+
+def isolate_paper(rgb):
+    """Find a light sheet against a contrasting surround. Keep the camera coordinates."""
+    h, w = rgb.shape[:2]
+    if min(h, w) < 64:
+        return rgb, None
+    scale = min(1., 640 / max(h, w))
+    small = cv2.resize(rgb, (max(1, round(w * scale)), max(1, round(h * scale))),
+                       interpolation=cv2.INTER_AREA)
+    brightness = cv2.GaussianBlur(small.min(axis=2), (5, 5), 0)
+    _, light = cv2.threshold(brightness, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    contours = sorted(cv2.findContours(light, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0],
+                      key=cv2.contourArea, reverse=True)
+    if not contours:
+        return rgb, None
+    outline = contours[0]
+    area = cv2.contourArea(outline)
+    if not .15 * light.size < area < .97 * light.size:
+        return rgb, None
+    if len(contours) > 1 and cv2.contourArea(contours[1]) > .6 * area:
+        return rgb, None
+    hull = cv2.convexHull(outline)
+    quad = cv2.approxPolyDP(hull, .018 * cv2.arcLength(hull, True), True)
+    if (len(quad) != 4 or area < .95 * cv2.contourArea(hull)
+            or abs(area - cv2.contourArea(quad)) > .08 * area):
+        return rgb, None
+    # Fill the external outline so dark text, stamps and portraits stay on the sheet.
+    sheet = cv2.drawContours(np.zeros_like(light), [outline], 0, 255, cv2.FILLED)
+    rim = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    inner = sheet > cv2.erode(sheet, rim)
+    outer = cv2.dilate(sheet, rim) > sheet
+    if not np.any(outer) or np.median(brightness[inner]) - np.median(brightness[outer]) < 25:
+        return rgb, None
+    interior = (light != 0) & (cv2.erode(sheet, rim) != 0)
+    if not interior.any():
+        return rgb, None
+    # A pale wood grain can connect to the paper in the brightness mask.
+    # Estimate the paper colour from its interior before tracing the edge.
+    chroma = cv2.cvtColor(small, cv2.COLOR_RGB2LAB)[:, :, 1:].astype(np.float32)
+    distance = np.linalg.norm(chroma - np.median(chroma[interior], axis=0), axis=2)
+    stock_colour = distance <= np.percentile(distance[interior], 95) + 5
+    stock = (interior & stock_colour).astype(np.float32)
+    surface = np.uint8((sheet != 0) & (light != 0) & stock_colour) * 255
+    surface = cv2.morphologyEx(surface, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    contour = max(cv2.findContours(surface, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0],
+                  key=cv2.contourArea)
+    if cv2.contourArea(contour) < .9 * area:
+        return rgb, None
+    sheet = cv2.drawContours(np.zeros_like(light), [contour], 0, 255, cv2.FILLED)
+    # Continue the local paper tone across the boundary. A hard white fill
+    # next to shaded paper would itself look like a printed line.
+    weights = cv2.GaussianBlur(stock, (0, 0), 6)
+    colours = cv2.GaussianBlur(small * stock[..., None], (0, 0), 6)
+    fill = (colours + .02 * np.median(small[inner], axis=0)) / (weights[..., None] + .02)
+    # Resolve the last few camera pixels at the true paper/desk transition.
+    # Apply the intensity test only in a narrow band; ink inside is untouched.
+    low = cv2.resize(cv2.erode(sheet, rim), (w, h), interpolation=cv2.INTER_NEAREST)
+    surround = cv2.dilate(sheet, rim)
+    high = cv2.resize(surround, (w, h), interpolation=cv2.INTER_NEAREST)
+    # Pure paper at the rim has nearly the same tone as the adjacent stock;
+    # mixed edge pixels still contain desk colour and create false ink.
+    expected = cv2.resize(np.uint8(np.clip(fill, 0, 255)), (w, h))
+    bright = cv2.inRange(cv2.subtract(expected, rgb), (0, 0, 0), (22, 22, 22))
+    boundary = low | (bright & high)
+    contours = cv2.findContours(boundary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+    if not contours:
+        return rgb, None
+    contour = max(contours, key=cv2.contourArea)
+    mask = cv2.drawContours(np.zeros((h, w), np.uint8), [contour], 0, 255, cv2.FILLED)
+    cleaned = rgb.copy()
+    cv2.copyTo(expected, cv2.bitwise_not(mask), cleaned)
+    # Preserve pigment for detection without extending proven zone coverage.
+    _keep_rim_ink(rgb, cleaned, mask, contour, small, surround == 0)
+    return cleaned, mask
 
 
 def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None):
@@ -387,13 +528,37 @@ def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None)
     with red ink removed so the votes themselves do not steer the fit. The
     scan must cover every nonzero zone pixel (the whole template if omitted).
     """
-    rgb = np.asarray(image.convert("RGB"))
+    original = np.asarray(image.convert("RGB"))
     if zones is not None and zones.shape != (template.height, template.width):
         raise ValueError("分區遮罩與空白票樣的像素尺寸須相同。")
+    rgb, paper = isolate_paper(original)
+    if paper is not None and image.size == template.size:
+        # A heavy printed frame can look like a sheet on a desk. If the blank
+        # has the same outline, keep the scan intact for print registration.
+        _, frame = isolate_paper(np.asarray(template.convert("RGB")))
+        if frame is not None:
+            rim = np.ones((5, 5), np.uint8)
+            beyond_frame = paper > cv2.dilate(frame, rim)
+            missing = paper < cv2.erode(frame, rim)
+            # A new stroke may interrupt the printed border. Only accept a
+            # gap inside the frame if its original pixels survived cleanup.
+            if not beyond_frame.any() and np.array_equal(rgb[missing], original[missing]):
+                rgb, paper = original, None
+    result = _align_page(rgb, template, min_score, zones, paper)
+    if paper is not None and result.ok and result.offsets is None:
+        coverage = cv2.warpPerspective(paper, result.matrix, template.size,
+                                       flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+        if not _paper_covers(coverage, zones):
+            return Alignment(None, result.matrix, result.score, "紙張未涵蓋完整判讀區域。", incomplete=True)
+    return result
+
+
+def _align_page(rgb, template, min_score, zones, paper):
+    image_size = rgb.shape[1::-1]
     pixels = (template if template.mode == "RGB" else template.convert("RGB")).tobytes()
     flat_image = flatten_paper(rgb)
     flat_template = _template_plane(template.size, pixels)
-    if image.size == template.size:
+    if image_size == template.size:
         # Most scans from a fixed scanner are already registered: keep the
         # original pixels (no resampling blur) when the printing lines up.
         score = edge_agreement(flat_template, flat_image, tolerance=1)
@@ -402,7 +567,7 @@ def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None)
             and edge_agreement(flat_image, flat_template) >= min_score
         ):
             return Alignment(
-                image.convert("RGB"),
+                Image.fromarray(rgb),
                 np.eye(3),
                 score,
                 f"影像已與空白票樣對齊，印刷框線吻合 {score:.0%}。",
@@ -437,14 +602,14 @@ def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None)
         if candidate in tried_local:
             return planar
         tried_local.add(candidate)
-        return _refine_paper_warp(rgb, reference, planar, zones, min_score)
+        return _refine_paper_warp(rgb, reference, planar, zones, min_score, paper)
 
-    result = _align_once(rgb, flat, luminance_plane, min_score, zones, sample, try_local)
+    result = _align_once(rgb, flat, luminance_plane, min_score, zones, sample, try_local, paper)
     if used_sampling and not (result.ok and result.score >= min(1.0, min_score + .01)
-                              and _inside_camera(result.matrix, template.size, image.size)):
+                              and _inside_camera(result.matrix, template.size, image_size)):
         # Recheck uncertain sampled fits from the original seeds.
         used_sampling = False
-        result = _align_once(rgb, flat, luminance_plane, min_score, zones, None, try_local)
+        result = _align_once(rgb, flat, luminance_plane, min_score, zones, None, try_local, paper)
     # Only refine an identifiable, imperfect planar fit. Clipped photographs
     # and unrelated forms must not acquire a new candidate area by warping.
     if result.matrix is not None and not result.incomplete and .75 <= result.score < .97:
@@ -452,7 +617,7 @@ def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None)
     return result
 
 
-def _align_once(rgb, flat, luminance_plane, min_score, zones, sample_ecc, try_local):
+def _align_once(rgb, flat, luminance_plane, min_score, zones, sample_ecc, try_local, paper):
     h, w = flat.template.shape
     same_size = rgb.shape[:2] == (h, w)
     candidates = []
@@ -502,14 +667,16 @@ def _align_once(rgb, flat, luminance_plane, min_score, zones, sample_ecc, try_lo
                 gray_plane.image, matrix, (w, h), flags=flags, borderValue=255
             )
             coverage = cv2.warpPerspective(
-                np.full(gray_plane.image.shape, 255, np.uint8),
+                np.full(gray_plane.image.shape, 255, np.uint8) if paper is None else paper,
                 matrix,
                 (w, h),
                 flags=flags,
                 borderValue=0,
             )
             visible = coverage == 255
-            return _contrast_agreement(gray_plane.print_contrast, _print_contrast(gray), visible), visible
+            score = _contrast_agreement(gray_plane.print_contrast, _print_contrast(gray),
+                                        _printed_paper(visible, paper))
+            return score, visible
 
         if best.matrix is not None:
             score, visible = verify(best.matrix)

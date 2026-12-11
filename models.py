@@ -14,6 +14,7 @@ class MarkKind(str, Enum):
     SQUARE_SEAL = "疑似方框私章"
     ROUND_SEAL = "疑似圓框私章"
     UNKNOWN_SHAPE = "形狀待查"
+    OVERLAPPING = "重疊圈印（章型待查）"
     DARK_STROKE = "新增深色筆跡"
     DARK_OFFICIAL = "圈選圖樣相符，印色待查"
     IMAGE_EDGE = "影像邊緣"

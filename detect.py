@@ -255,6 +255,170 @@ def _contrast_shape(scores, region, pixels):
     return MarkKind.UNKNOWN_SHAPE.value
 
 
+@lru_cache(maxsize=32)
+def _ring_kernel(radius):
+    kernel = np.zeros((2 * radius + 3,) * 2, np.uint8)
+    cv2.circle(kernel, (radius + 1, radius + 1), radius, 255, 1, cv2.LINE_AA)
+    return kernel.astype(np.float32) / kernel.sum()
+
+
+def _ring_centres(patch):
+    _, ink = cv2.threshold(patch, 0, 1, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    signal = cv2.GaussianBlur(ink.astype(np.float32), (3, 3), .8)
+    # At each possible centre, measure how much of the circumference has ink.
+    bands = {r: cv2.filter2D(signal, -1, _ring_kernel(r), borderType=cv2.BORDER_CONSTANT)
+             for r in range(12, 41)}
+    quality = np.zeros_like(signal)
+    radii = np.zeros(ink.shape, np.int32)
+    for r in range(17, 36):
+        contrast = bands[r] - np.maximum(bands[r - 5], bands[r + 5])
+        good = (bands[r] >= .73) & (contrast >= .40) & (quality < contrast)
+        quality[good] = contrast[good]
+        radii[good] = r
+    distance = cv2.distanceTransform(1 - ink, cv2.DIST_L2, 5)
+    angles = np.arange(96) * (2 * np.pi / 96)
+    unit = np.column_stack((np.cos(angles), np.sin(angles)))
+    rings = []
+    while len(rings) < 3:
+        _, peak, _, centre = cv2.minMaxLoc(quality)
+        if peak <= 0:
+            break
+        x, y = centre
+        radius = radii[y, x]
+        cv2.circle(quality, centre, round(.34 * radius), 0, -1)
+        px, py = np.rint(centre + radius * unit).astype(int).T
+        inside = (px >= 0) & (px < ink.shape[1]) & (py >= 0) & (py < ink.shape[0])
+        supported = np.zeros(len(unit), bool)
+        supported[inside] = distance[py[inside], px[inside]] <= 2
+        if supported.mean() >= .90 and supported.reshape(12, 8).any(axis=1).all():
+            rings.append((np.asarray(centre), radius))
+    return rings
+
+
+def _split_rings(mark, red):
+    """Separate two offset rims only when pigment supports both circumferences."""
+    h, w = mark.pixels.shape
+    side = min(h, w)
+    if side < 20 or max(h, w) > 2.4 * side:
+        return [mark]
+    x, y, right, bottom = mark.box
+    patch = np.where(mark.pixels, red[y:bottom+1, x:right+1], 0)
+    scale = 65 / side
+    patch = cv2.resize(np.uint8(np.clip(patch, 0, 255)), (round(w*scale), round(h*scale)),
+                       interpolation=cv2.INTER_AREA)
+    rings = _ring_centres(patch)
+    if len(rings) != 2:
+        return [mark]
+    (c1, r1), (c2, r2) = rings
+    spacing = np.linalg.norm(c1 - c2)
+    if min(r1, r2) < .83 * max(r1, r2) or not .32 * max(r1, r2) < spacing < r1 + r2:
+        return [mark]
+    ys, xs = np.nonzero(mark.pixels)
+    points = (np.column_stack((xs, ys)) + .5) * scale - .5
+    d1, d2 = (np.linalg.norm(points - c, axis=1) for c in (c1, c2))
+    if np.mean((d1 <= r1 + 4) | (d2 <= r2 + 4)) < .97:
+        return [mark]
+    # Keep every observed pixel once. Ambiguous shared strokes cannot
+    # establish either impression's handedness.
+    in_first, in_second = d1 <= r1 + 3, d2 <= r2 + 3
+    first = np.abs(d1 - r1) <= np.abs(d2 - r2)
+    first[in_first != in_second] = in_first[in_first != in_second]
+    if first.all() or not first.any():
+        return [mark]
+    result = []
+    for selected in (first, ~first):
+        yy, xx = ys[selected], xs[selected]
+        left, top = xx.min(), yy.min()
+        pixels = np.zeros((yy.max()-top+1, xx.max()-left+1), bool)
+        pixels[yy-top, xx-left] = True
+        box = (x+left, y+top, x+xx.max(), y+yy.max())
+        result.append(Mark(box, MarkKind.OVERLAPPING.value, mark.strength, pixels))
+    return result
+
+
+def _resolve_red_marks(marks, red):
+    """Recover disconnected inner strokes and independently visible overlapping rings."""
+    fragments = set()
+    result = []
+    unknown = [i for i, m in enumerate(marks) if m.kind == MarkKind.UNKNOWN_SHAPE and m.strength > 0]
+    for i in sorted(unknown, key=lambda i: marks[i].pixels.size, reverse=True):
+        if i in fragments:
+            continue
+        mark = marks[i]
+        x, y, r, b = mark.box
+        h, w = mark.pixels.shape
+        # Joining a spoke cannot turn a tiny speck or a long stroke into a round stamp.
+        possible_parts = unknown if min(h, w) >= 14 and .73 <= w / h <= 1.36 else ()
+        for j in possible_parts:
+            part = marks[j]
+            l, t, rr, bb = part.box
+            if (j == i or j in fragments or part.pixels.size > .18 * mark.pixels.size
+                    or not (x <= l <= rr <= r and y <= t <= bb <= b)):
+                continue
+            # An inner spoke runs outwards from near the centre. Preserve
+            # isolated dots and other independent marks inside a large box.
+            yy, xx = np.nonzero(part.pixels)
+            radial = np.hypot(xx + l - (x+r)/2, yy + t - (y+b)/2)
+            radius = min(r-x+1, b-y+1) / 2
+            if radial.min() > .45 * radius or radial.max() - radial.min() < .35 * radius:
+                continue
+            if classify_shape(mark.pixels.astype(np.uint8)) != MarkKind.UNKNOWN_SHAPE:
+                continue
+            pixels = mark.pixels.copy()
+            pixels[t-y:bb-y+1, l-x:rr-x+1] |= part.pixels
+            shape = classify_shape(pixels.astype(np.uint8))
+            if shape in (MarkKind.OFFICIAL, MarkKind.REVERSED):
+                # The outline and the interior spoke explain one glyph.
+                # Only promote it if the red contrast alone confirms its shape.
+                verified = _contrast_shape((red,), np.s_[y:b+1, x:r+1], pixels)
+                kind = shape if verified == shape else MarkKind.UNKNOWN_SHAPE.value
+                mark = Mark(mark.box, kind, mark.strength, pixels)
+                fragments.add(j)
+                break
+        if mark.kind == MarkKind.UNKNOWN_SHAPE:
+            result.extend(_split_rings(mark, red))
+        else:
+            result.append(mark)
+    unknown = set(unknown)
+    result.extend(m for i, m in enumerate(marks) if i not in unknown)
+    return sorted(result, key=lambda m: (m.box[1], m.box[0]))
+
+
+def _displaced_print(rgb, ref, mark):
+    """Check whether nearby printed structure predicts a small dark residual."""
+    x, y, right, bottom = mark.box
+    h, w = rgb.shape[:2]
+    pad = max(6, min(16, round(min(h, w) / 100)))
+    search = 2 * pad
+    margin = pad + search
+    if (max(mark.pixels.shape) > 4*pad or x < margin or y < margin
+            or right + margin >= w or bottom + margin >= h):
+        return False
+    window = np.s_[y-pad:bottom+pad+1, x-pad:right+pad+1]
+    observed = cv2.cvtColor(rgb[window], cv2.COLOR_RGB2GRAY)
+    reference = cv2.cvtColor(ref[y-margin:bottom+margin+1, x-margin:right+margin+1], cv2.COLOR_RGB2GRAY)
+    support = np.ones_like(observed)
+    support[pad-1:-pad+1, pad-1:-pad+1] = 0
+    if observed[support != 0].std() < 15 or reference.min() >= 150:
+        return False
+    # Estimate displacement from surrounding print, excluding the suspect stroke.
+    scores = cv2.matchTemplate(reference, observed, cv2.TM_CCOEFF_NORMED, mask=support)
+    scores[~np.isfinite(scores) | (scores > 1.0001)] = -1
+    _, best, _, (sx, sy) = cv2.minMaxLoc(scores)
+    if best < .78 or best - scores[search, search] < .15:
+        return False
+    yy, xx = np.nonzero(mark.pixels)
+    near = cv2.erode(reference, np.ones((5, 5), np.uint8))
+    if np.mean(near[yy+pad+sy, xx+pad+sx] < 150) < .90:
+        return False
+    # A separate pen stroke parallel to an intact rule must survive. At a
+    # displaced rule its former location in the photograph has grown lighter.
+    old = rgb[y+yy+sy-search, x+xx+sx-search].astype(np.int16)
+    new = rgb[y+yy, x+xx].astype(np.int16)
+    change = old - new
+    return np.median(change.min(axis=1)) > 12 and np.median(np.ptp(change, axis=1)) < 30
+
+
 def _camera_marks(rgb, ref, paper):
     red, dark, red_body, body, core = _camera_ink(rgb, ref, paper)
     marks = []
@@ -292,8 +456,10 @@ def _camera_marks(rgb, ref, paper):
             kind = _dark_kind(kind)
         if x == 0 or y == 0 or x + w == rgb.shape[1] or y + h == rgb.shape[0]:
             kind = MarkKind.IMAGE_EDGE.value
-        marks.append(Mark((x, y, x + w - 1, y + h - 1), kind, level, pixels))
-    return sorted(marks, key=lambda m: (m.box[1], m.box[0]))
+        mark = Mark((x, y, x + w - 1, y + h - 1), kind, level, pixels)
+        if kind != MarkKind.DARK_STROKE or not _displaced_print(rgb, ref, mark):
+            marks.append(mark)
+    return _resolve_red_marks(marks, red)
 
 
 def _max_channel(rgb):
@@ -371,7 +537,9 @@ def find_marks(image, blank=None):
         x, y, w, h = cv2.boundingRect(contour)
         if w * h < 6:
             continue
-        crop = ink[y : y + h, x : x + w]
+        enclosed = np.zeros((h, w), np.uint8)
+        cv2.drawContours(enclosed, [contour], 0, 1, cv2.FILLED, offset=(-x, -y))
+        crop = ink[y : y + h, x : x + w] & enclosed
         if cv2.countNonZero(crop) < 5:
             continue
         kind = classify_shape(crop)
@@ -379,7 +547,7 @@ def find_marks(image, blank=None):
         if x == 0 or y == 0 or x + w == image.width or y + h == image.height:
             kind = MarkKind.IMAGE_EDGE.value
         marks.append(Mark((x, y, x + w - 1, y + h - 1), kind, level, crop != 0))
-    return sorted(marks, key=lambda m: (m.box[1], m.box[0]))
+    return _resolve_red_marks(marks, strength)
 
 
 def intersects(a, b):

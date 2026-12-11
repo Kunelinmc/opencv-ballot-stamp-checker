@@ -22,6 +22,63 @@ class AlignmentTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertTrue(np.array_equal(np.asarray(result.image), np.asarray(page)))
 
+    def test_registered_scan_preserves_a_printed_outer_frame(self):
+        scan = np.full((260, 400, 3), 255, np.uint8)
+        cv2.rectangle(scan, (3, 3), (396, 256), (0, 0, 0), 8)
+        cv2.rectangle(scan, (45, 55), (215, 205), (0, 0, 0), 2)
+        template = Image.fromarray(scan)
+        for marked in (False, True):
+            with self.subTest(marked=marked):
+                page = scan.copy()
+                if marked:
+                    cv2.circle(page, (90, 95), 15, (180, 30, 30), 3)
+                    cv2.line(page, (125, 3), (160, 19), (180, 30, 30), 3)
+                result = align_to_template(Image.fromarray(page), template)
+                self.assertTrue(result.ok, result.message)
+                np.testing.assert_array_equal(result.image, page)
+
+    def test_registered_print_cannot_hide_a_missing_strip_of_paper(self):
+        template = self.layout.template.resize((608, 378))
+        page = np.asarray(template).copy()
+        page[:16] = (65, 65, 65)
+        zones = cv2.resize(self.layout.labels, template.size, interpolation=cv2.INTER_NEAREST)
+        zones[3:8, 100:120] = 1
+        result = align_to_template(Image.fromarray(page), template, zones=zones)
+        self.assertFalse(result.ok)
+        self.assertTrue(result.incomplete, result.message)
+
+    def test_paper_mask_excludes_desk_but_keeps_ink_and_checks_zone_coverage(self):
+        template = self.layout.template.resize((608, 378))
+        page = np.asarray(template).copy()
+        cv2.circle(page, (102, 32), 10, (170, 25, 40), 3)
+        # The template has a white margin above its printing. In the camera
+        # this part of the template grid projects onto a strip of wood.
+        y, x = np.indices((468, 708))
+        grain = (12 * np.sin(x / 7 + np.sin(y / 19))).astype(np.int16)
+        desk = np.uint8(np.array([108, 72, 48]) + grain[..., None])
+        desk[62:428, 50:658] = page[12:]
+        photo = Image.fromarray(desk)
+        zones = cv2.resize(self.layout.labels, template.size, interpolation=cv2.INTER_NEAREST)
+        result = align_to_template(photo, template, zones=zones)
+        self.assertTrue(result.ok, result.message)
+        aligned = np.asarray(result.image)
+        self.assertGreater(aligned[:7].min(), 230)
+        self.assertGreater(alignment.red_ink(aligned[18:47, 87:118])[0].sum(), 150)
+        np.testing.assert_array_equal(np.asarray(photo), desk)
+        # The added zone falls inside the photograph, but outside the sheet.
+        zones[2:6, 80:100] = 1
+        clipped = align_to_template(photo, template, zones=zones)
+        self.assertFalse(clipped.ok)
+        self.assertTrue(clipped.incomplete, clipped.message)
+
+    def test_two_similar_sheets_do_not_select_a_background_mask(self):
+        scene = np.full((240, 400, 3), (100, 70, 45), np.uint8)
+        scene[20:220, 10:190] = 230
+        scene[20:220, 210:390] = 235
+        rgb, mask = alignment.isolate_paper(scene)
+        self.assertIsNone(mask)
+        self.assertIs(rgb, scene)
+
     def test_ecc_samples_odd_template_and_preserves_camera_coordinates(self):
         template = cv2.resize(np.asarray(self.layout.template.convert("L")), (435, 313))
         truth = np.float64([[1.04, .08, 11], [-.035, .99, 24], [.0001, -.00005, 1]])
@@ -67,6 +124,21 @@ class AlignmentTests(unittest.TestCase):
                 np.testing.assert_array_equal(starts[-1], seed)
                 np.testing.assert_array_equal(result, seed)
 
+    def test_dense_retry_reuses_only_a_completed_dense_solve(self):
+        image = np.random.default_rng(17).integers(0, 256, (300, 400), dtype=np.uint8)
+        seed = np.eye(3)
+        dense = np.float32([[1, 0, 4], [0, 1, 2], [0, 0, 1]])
+        for sampled in (None, seed + np.diag([.01, .01, 0])):
+            plane = alignment._RegistrationPlane(image[::-1], image)
+            with self.subTest(sampled=sampled is not None), patch.object(
+                cv2, "findTransformECC", return_value=(1.0, dense)
+            ) as solve:
+                first = plane.refine(seed, lambda *args: sampled)
+                np.testing.assert_array_equal(first, dense if sampled is None else sampled)
+                self.assertEqual(solve.call_count, int(sampled is None))
+                np.testing.assert_array_equal(plane.refine(seed.copy(), None), dense)
+                self.assertEqual(solve.call_count, 1)
+
     def test_template_preprocessing_is_reused_until_pixels_change(self):
         alignment._template_plane.cache_clear()
         self.addCleanup(alignment._template_plane.cache_clear)
@@ -95,6 +167,21 @@ class AlignmentTests(unittest.TestCase):
         points = np.float32([[[60, 50]], [[320, 230]]])
         error = cv2.perspectiveTransform(points, result.matrix) - cv2.perspectiveTransform(points, matrix)
         self.assertLess(np.abs(error).max(), 2)
+
+    def test_rule_seed_handles_quarter_turns_without_features(self):
+        template = cv2.resize(np.asarray(self.layout.template.convert("L")), (608, 378))
+        corners = np.float32([[[0, 0], [607, 0], [607, 377], [0, 377]]])
+        image = template
+        expected = corners.copy()
+        for turns in range(4):
+            with self.subTest(turns=turns):
+                seed = alignment._rule_homography(image, template)
+                self.assertIsNotNone(seed)
+                refined = alignment._refine_ecc(image, template, seed)
+                np.testing.assert_allclose(cv2.perspectiveTransform(corners, refined), expected, atol=.5)
+            x, y = expected[0].T
+            expected = np.stack((y, image.shape[1] - 1 - x), axis=-1)[None]
+            image = cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE)
 
     def test_unrelated_form_is_rejected(self):
         form = np.full((600, 850, 3), 255, np.uint8)

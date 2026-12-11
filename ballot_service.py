@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import numpy as np
 from PIL import Image
 
-from alignment import align_to_template, capture_issue, printed_lines_match
+from alignment import align_to_template, capture_issue, isolate_paper, printed_lines_match
 from detect import find_marks, read_vote
 from layout import suggest_columns
 from models import (
@@ -41,6 +41,11 @@ def detect_with_reference(image, blank):
     return marks, matches
 
 
+def _paper_image(image):
+    cleaned, mask = isolate_paper(np.asarray(image.convert("RGB")))
+    return Image.fromarray(cleaned) if mask is not None else image
+
+
 def prepare_ballot(source, layout: Layout | None) -> PreparedBallot:
     if not isinstance(source, Image.Image):
         source = load_photo(source)
@@ -56,10 +61,12 @@ def prepare_ballot(source, layout: Layout | None) -> PreparedBallot:
             )
         image, matrix, offsets = aligned.image, aligned.matrix, aligned.offsets
         fields = layout.fields()
+        marks, matches = detect_with_reference(image, blank)
     else:
         layout = None
-        fields = [Field("", box) for box in suggest_columns(image)]
-    marks, matches = detect_with_reference(image, blank)
+        paper = _paper_image(source)
+        fields = [Field("", box) for box in suggest_columns(paper)]
+        marks, matches = find_marks(paper), False
     return PreparedBallot(
         source, image, matrix, layout, fields, marks, matches, note, None, offsets, alignment=aligned
     )
@@ -67,13 +74,17 @@ def prepare_ballot(source, layout: Layout | None) -> PreparedBallot:
 
 def compare_blank(path, image, fields):
     blank = load_photo(path)
-    if not printed_lines_match(image, blank):
+    matches = is_identical_image(image.convert("RGB"), blank)
+    reference = _paper_image(blank)
+    page = reference if matches else _paper_image(image)
+    if not printed_lines_match(page, reference):
         raise ValueError("請使用尺寸相同且印刷框線已對齊的空白票樣。")
-    if any(mark.kind in (MarkKind.OFFICIAL, MarkKind.REVERSED) for mark in find_marks(blank)):
+    if any(mark.kind in (MarkKind.OFFICIAL, MarkKind.REVERSED, MarkKind.OVERLAPPING)
+           for mark in find_marks(reference)):
         raise ValueError("參考圖上已偵測到圈印，請改用尚未圈選的空白票樣。")
-    marks, matches = detect_with_reference(image, blank)
+    marks = find_marks(page, reference)
     if fields is None:
-        fields = [Field("", box) for box in suggest_columns(image)]
+        fields = [Field("", box) for box in suggest_columns(page)]
     return marks, matches, fields
 
 
