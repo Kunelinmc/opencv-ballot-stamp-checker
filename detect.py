@@ -190,7 +190,8 @@ def _camera_ink(rgb, ref, paper):
     reference_red = red_excess(reference)
     red = red_excess(flat) - np.maximum(0, cv2.dilate(reference_red, near))
     gray = cv2.cvtColor(flat, cv2.COLOR_RGB2GRAY)
-    dark = cv2.erode(cv2.cvtColor(reference, cv2.COLOR_RGB2GRAY), near) - gray
+    darkest_print = cv2.erode(cv2.cvtColor(reference, cv2.COLOR_RGB2GRAY), near)
+    dark = darkest_print - gray
 
     # The local noise floor rises in shadows after white balancing. Estimate
     # it from high-frequency camera residuals on paper in each channel.
@@ -217,6 +218,7 @@ def _camera_ink(rgb, ref, paper):
     red_body = (red > 0.5 * red_limit) | (
         (paper != 0) & (red > red_limit / 3) & (dark > dark_limit / 3)
     )
+    red_on_print = red_body & (darkest_print < 150)
     body = (red_body | (dark > 0.63 * dark_limit)).astype(np.uint8)
     # Printed colors can shift under clipped highlights. Weak red needs
     # corroborating darkening before it can start a new mark.
@@ -230,7 +232,7 @@ def _camera_ink(rgb, ref, paper):
         support = (red > red_limit) | (dark > np.maximum(128, 2 * dark_limit))
         support[rim:-rim, rim:-rim] = True
         core &= support
-    return red, dark, red_body, body, core
+    return red, dark, red_body, body, core, red_on_print
 
 
 def _dark_kind(shape):
@@ -241,17 +243,29 @@ def _dark_kind(shape):
     return shape
 
 
-def _contrast_shape(scores, region, pixels):
+def _trimmed_shape(glyph):
+    left, top, w, h = cv2.boundingRect(glyph)
+    if not w or not h:
+        return MarkKind.UNKNOWN_SHAPE.value
+    return classify_shape(glyph[top : top + h, left : left + w])
+
+
+def _contrast_shape(scores, region, pixels, *, red_on_print=None):
     # A camera may blur chroma more than luminance, especially after JPEG
     # encoding. Separate the stroke from optical blur at its local contrast.
     for score in scores:
         patch = np.where(pixels, np.clip(score[region], 0, 255), 0).astype(np.uint8)
         _, glyph = cv2.threshold(patch, 0, 1, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
-        left, top, w, h = cv2.boundingRect(glyph)
-        if w and h:
-            kind = classify_shape(glyph[top : top + h, left : left + w])
-            if kind != MarkKind.UNKNOWN_SHAPE:
-                return kind
+        kind = _trimmed_shape(glyph)
+        if kind != MarkKind.UNKNOWN_SHAPE:
+            return kind
+        # A black rule can attenuate red ink below the stamp-wide Otsu
+        # threshold. Retry with measured red pixels near the reference print,
+        # never the printed line itself or pixels outside the joined mark.
+        if red_on_print is not None:
+            recovered = red_on_print[region] & pixels & (glyph == 0)
+            if recovered.any():
+                return _trimmed_shape(glyph | recovered)
     return MarkKind.UNKNOWN_SHAPE.value
 
 
@@ -336,7 +350,7 @@ def _split_rings(mark, red):
     return result
 
 
-def _resolve_red_marks(marks, red):
+def _resolve_red_marks(marks, red, *, red_on_print=None):
     """Recover disconnected inner strokes and independently visible overlapping rings."""
     fragments = set()
     result = []
@@ -370,7 +384,9 @@ def _resolve_red_marks(marks, red):
             if shape in (MarkKind.OFFICIAL, MarkKind.REVERSED):
                 # The outline and the interior spoke explain one glyph.
                 # Only promote it if the red contrast alone confirms its shape.
-                verified = _contrast_shape((red,), np.s_[y:b+1, x:r+1], pixels)
+                verified = _contrast_shape(
+                    (red,), np.s_[y:b+1, x:r+1], pixels, red_on_print=red_on_print
+                )
                 kind = shape if verified == shape else MarkKind.UNKNOWN_SHAPE.value
                 mark = Mark(mark.box, kind, mark.strength, pixels)
                 fragments.add(j)
@@ -420,7 +436,7 @@ def _displaced_print(rgb, ref, mark):
 
 
 def _camera_marks(rgb, ref, paper):
-    red, dark, red_body, body, core = _camera_ink(rgb, ref, paper)
+    red, dark, red_body, body, core, red_on_print = _camera_ink(rgb, ref, paper)
     marks = []
     contours = cv2.findContours(body, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
     for contour in contours:
@@ -459,7 +475,7 @@ def _camera_marks(rgb, ref, paper):
         mark = Mark((x, y, x + w - 1, y + h - 1), kind, level, pixels)
         if kind != MarkKind.DARK_STROKE or not _displaced_print(rgb, ref, mark):
             marks.append(mark)
-    return _resolve_red_marks(marks, red)
+    return _resolve_red_marks(marks, red, red_on_print=red_on_print)
 
 
 def _max_channel(rgb):

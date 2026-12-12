@@ -89,6 +89,37 @@ class BallotTests(unittest.TestCase):
         cv2.line(rgb, (49, 49), (40, 36), ink, 3)
         self.assertEqual([m.kind for m in find_marks(Image.fromarray(rgb))], [MarkKind.OFFICIAL])
 
+    def test_detached_spoke_and_faint_red_diameter_on_printed_rule(self):
+        def photograph(*, rule=True, stroke=True):
+            blank = np.full((155, 155, 3), 255, np.uint8)
+            page = np.full_like(blank, 210)
+            if rule:
+                cv2.line(blank, (10, 75), (140, 75), (0, 0, 0), 3)
+                cv2.line(page, (10, 75), (140, 75), (24, 24, 24), 3)
+            ink = (161, 43, 50)
+            cv2.circle(page, (75, 75), 29, ink, 2)
+            cv2.circle(page, (59, 51), 8, (210, 210, 210), -1)
+            cv2.line(page, (71, 69), (62, 56), ink, 2)
+            if stroke:
+                faint = (50, 12, 15) if rule else (180, 142, 145)
+                cv2.line(page, (75, 75), (103, 75), faint, 2)
+            cv2.line(page, (46, 75), (75, 75), ink, 2)
+            return Image.fromarray(page), Image.fromarray(blank)
+
+        page, blank = photograph()
+        marks = find_marks(page, blank)
+        self.assertEqual([m.kind for m in marks], [MarkKind.OFFICIAL])
+        reflected = find_marks(ImageOps.mirror(page), ImageOps.mirror(blank))
+        self.assertEqual([m.kind for m in reflected], [MarkKind.REVERSED])
+
+        # Neither a black rule alone nor weak contrast away from print can
+        # supply the missing half of a diameter during the second check.
+        for options in (dict(stroke=False), dict(rule=False)):
+            with self.subTest(**options):
+                marks = find_marks(*photograph(**options))
+                self.assertTrue(marks)
+                self.assertTrue(all(m.kind == MarkKind.UNKNOWN_SHAPE for m in marks))
+
     def test_displaced_print_is_excluded_but_an_added_pen_stroke_survives(self):
         ref = np.full((180, 220, 3), 255, np.uint8)
         photo = np.full_like(ref, 216)
