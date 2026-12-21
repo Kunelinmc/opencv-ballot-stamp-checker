@@ -7,7 +7,7 @@ from threading import Event, get_ident
 from unittest.mock import patch
 
 import numpy as np
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 from app import BallotPanel, main
 from models import load_photo
@@ -15,6 +15,41 @@ from tests.helpers import BLANK_TEMPLATE, NAMES, new_test_root, wait_for_ballot,
 
 
 class AppStartupTests(unittest.TestCase):
+    def test_polar_details_keep_confirmation_visible_at_125_percent(self):
+        root = new_test_root()
+        self.addCleanup(root.destroy)
+        root.attributes("-alpha", 0)
+        root.tk.call("tk", "scaling", 120 / 72)
+        root.geometry("1170x678")
+        panel = BallotPanel(root)
+        panel.pack(fill="both", expand=True)
+        page = panel.layout.template.copy()
+        draw = ImageDraw.Draw(page)
+        draw.ellipse((907, 115, 973, 181), outline="#bd2637", width=4)
+        draw.line((908, 147, 972, 147), fill="#bd2637", width=4)
+        draw.line((940, 147, 922, 120), fill="#bd2637", width=4)
+        panel.install_image("stamp.png", page)
+        wait_for_ballot(panel)
+        panel.mark_list.selection_set(0)
+        panel.focus_mark(None)
+        root.update()
+        self.assertTrue(panel.polar_label.winfo_ismapped())
+        button = panel.confirm_button
+        self.assertTrue(button.winfo_ismapped())
+        self.assertEqual(button.winfo_height(), button.winfo_reqheight())
+        view = panel.sidebar_view
+        height = view.winfo_height()
+        button_y = button.winfo_rooty()
+        view.yview_moveto(1)
+        root.update()
+        self.assertEqual(view.yview()[1], 1)
+        self.assertEqual(button.winfo_rooty(), button_y)
+        button.invoke()
+        root.update()
+        self.assertTrue(panel.confirmed)
+        self.assertGreater(view.winfo_height(), height)
+        self.assertEqual(view.yview()[0], 0)
+
     def test_main_window_opens_a_ballot_with_ctrl_o(self):
         root = new_test_root()
         root.attributes("-alpha", 0)
@@ -160,6 +195,29 @@ class BallotPanelTests(unittest.TestCase):
         self.assertEqual([canvas.type(item) for item in canvas.find_all()], ["image"])
         displayed = ImageTk.getimage(panel.photo).crop((16, 16, w + 16, h + 16))
         np.testing.assert_array_equal(displayed.convert("RGB"), source)
+
+    def test_polar_details_follow_selection_and_clear_on_reload(self):
+        panel = self.window
+        panel.layout = None
+        page = Image.new("RGB", (155, 100), "white")
+        draw = ImageDraw.Draw(page)
+        draw.ellipse((17, 17, 83, 83), outline="#bd2637", width=4)
+        draw.line((18, 49, 82, 49), fill="#bd2637", width=4)
+        draw.line((50, 49, 32, 22), fill="#bd2637", width=4)
+        draw.rectangle((110, 45, 140, 51), fill="#bd2637")
+        panel.install_image("test.png", page)
+        wait_for_ballot(panel)
+        for i in (0, 1, 0):
+            panel.mark_list.selection_clear(0, "end")
+            panel.mark_list.selection_set(i)
+            panel.focus_mark(None)
+            self.assertEqual(bool(panel.polar_label.winfo_manager()), i == 0)
+            if i == 0:
+                self.assertIn("模板與極座標相符", panel.polar_label["text"])
+                self.assertIn("夾角", panel.polar_label["text"])
+        panel.install_image("empty.png", Image.new("RGB", page.size, "white"))
+        wait_for_ballot(panel)
+        self.assertFalse(panel.polar_label.winfo_manager())
 
     def test_zone_outline_shows_holes_and_disconnected_regions(self):
         panel = self.window

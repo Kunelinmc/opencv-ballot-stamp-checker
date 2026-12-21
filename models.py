@@ -46,12 +46,26 @@ class Field:
 
 
 @dataclass(frozen=True)
+class PolarResult:
+    kind: str
+    reason: str
+    ring_coverage: float | None = None
+    peaks_deg: tuple[float, ...] = ()
+    diameter_error_deg: float | None = None
+    branch_deg: float | None = None
+
+
+@dataclass(frozen=True)
 class Mark:
     box: tuple[int, int, int, int]
     kind: str
     strength: float
     # Ink pixels inside ``box`` (same shape as the box). Used for zone shares.
     pixels: np.ndarray | None = field(default=None, compare=False, repr=False)
+    # Only single template matches are cross-checked. Keep both observations
+    # even when their disagreement changes the final kind to UNKNOWN_SHAPE.
+    template_kind: str | None = field(default=None, compare=False)
+    polar: PolarResult | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)

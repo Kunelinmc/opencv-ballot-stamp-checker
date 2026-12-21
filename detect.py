@@ -1,6 +1,7 @@
 """Optical screening of single-choice ballots: mark detection, shape matching, and vote rules."""
+from dataclasses import replace
 from functools import lru_cache
-from math import cos, radians, sin
+from math import atan2, cos, degrees, radians, sin
 
 import cv2
 import numpy as np
@@ -30,9 +31,82 @@ from models import (
     Layout,
     Mark,
     MarkKind,
+    PolarResult,
     Reading,
     VoteStatus,
 )
+
+
+# Endpoint of the oblique radius in the unrotated, unreflected template.
+BRANCH_X, BRANCH_Y = -16, -24
+BRANCH_DEG = degrees(atan2(-BRANCH_Y, -BRANCH_X))
+MIN_RING = 0.85
+MIN_CENTER = 0.15
+MIN_PROFILE = 0.50
+MAX_DIAMETER_ERROR = 12.0
+MAX_BRANCH_ERROR = 10.0
+
+
+def normalized_glyph(crop):
+    """Fit a tightly cropped binary impression to the template's 65×65 grid."""
+    h, w = crop.shape
+    if min(h, w) < 14 or not 0.73 <= w / h <= 1.36:
+        return None
+    glyph = np.zeros((65, 65), np.uint8)
+    ink = (crop != 0).astype(np.float32)
+    glyph[2:63, 2:63] = cv2.resize(ink, (61, 61), interpolation=cv2.INTER_AREA) > 0.26
+    return glyph
+
+
+def _peak_angles(profile):
+    # Cut the circle at the weakest signal to keep a spoke crossing 0° intact.
+    cut = int(profile.argmin())
+    p = np.roll(profile, -cut)
+    edges = np.diff((p >= MIN_PROFILE).astype(np.int8), prepend=0, append=0)
+    peaks = []
+    for start, stop in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
+        if stop - start < 3:
+            continue
+        center = np.average(np.arange(start, stop), weights=p[start:stop])
+        peaks.append(float((center + cut) % 360))
+    return tuple(sorted(peaks))
+
+
+def analyze_polar(pixels) -> PolarResult:
+    """Check the rim and handedness of a final mask, without using template scores."""
+    glyph = normalized_glyph(pixels)
+    unknown = MarkKind.UNKNOWN_SHAPE.value
+    if glyph is None:
+        return PolarResult(unknown, "尺寸或長寬比不合")
+
+    # Rows are degrees clockwise from the right, columns are radii in pixels.
+    polar = cv2.warpPolar(
+        glyph.astype(np.float32), (32, 360), (32.0, 32.0), 32.0,
+        cv2.WARP_POLAR_LINEAR | cv2.INTER_LINEAR | cv2.WARP_FILL_OUTLIERS,
+    )
+    ring = float(np.mean(polar[:, 25:32].max(axis=1) >= 0.5))
+    peaks = _peak_angles(polar[:, 9:23].mean(axis=1))
+    if ring < MIN_RING:
+        return PolarResult(unknown, "外圈覆蓋不足", ring, peaks)
+    if len(peaks) != 3:
+        return PolarResult(unknown, "無法分出三條射線", ring, peaks)
+    if polar[:, 2:6].mean() < MIN_CENTER:
+        return PolarResult(unknown, "圓心附近缺墨", ring, peaks)
+
+    # Pick the most nearly antipodal pair. Rotate the second end back by
+    # 180° before averaging, then measure the branch relative to this axis.
+    a, b, c = peaks
+    pairs = [(a, b, c), (a, c, b), (b, c, a)]
+    left, right, branch = min(pairs, key=lambda t: abs(t[1] - t[0] - 180))
+    error = abs(right - left - 180)
+    if error > MAX_DIAMETER_ERROR:
+        return PolarResult(unknown, "找不到可信的直徑", ring, peaks, error)
+    axis = (left + (right - 180)) / 2
+    delta = (branch - axis + 90) % 180 - 90
+    if abs(abs(delta) - BRANCH_DEG) > MAX_BRANCH_ERROR:
+        return PolarResult(unknown, "斜線角度不符", ring, peaks, error, delta)
+    kind = MarkKind.OFFICIAL.value if delta > 0 else MarkKind.REVERSED.value
+    return PolarResult(kind, "外圈與射線方向相符", ring, peaks, error, delta)
 
 
 @lru_cache(maxsize=1)
@@ -51,7 +125,7 @@ def patterns():
             mask = np.zeros((65, 65), np.uint8)
             cv2.circle(mask, (32, 32), 29, 1, 3)
             cv2.line(mask, point(-29, 0), point(29, 0), 1, 3)
-            cv2.line(mask, point(0, 0), point(-16 * mirror, -24), 1, 3)
+            cv2.line(mask, point(0, 0), point(BRANCH_X * mirror, BRANCH_Y), 1, 3)
             templates.append(mask)
     stack = np.stack(templates)
     yy, xx = np.ogrid[:65, :65]
@@ -63,13 +137,9 @@ def patterns():
 
 
 def classify_shape(crop):
-    h, w = crop.shape
-    if min(h, w) < 14:
-        return MarkKind.UNKNOWN_SHAPE.value
-    if not 0.73 <= w / h <= 1.36:
+    glyph = normalized_glyph(crop)
+    if glyph is None:
         return private_seal_shape(crop)
-    glyph = np.zeros((65, 65), np.uint8)
-    glyph[2:63, 2:63] = cv2.resize(crop.astype(np.float32), (61, 61), interpolation=cv2.INTER_AREA) > 0.26
     template, expanded, inner, kernel = patterns()
     seen = glyph.astype(bool)
     spread = cv2.dilate(glyph, kernel).astype(bool)
@@ -350,6 +420,17 @@ def _split_rings(mark, red):
     return result
 
 
+def _cross_check_stamp(mark):
+    """Only corroborate a template match. Never promote an unresolved shape."""
+    # Ink colour affects eligibility, but the template describes shape alone.
+    template_kind = MarkKind.OFFICIAL.value if mark.kind == MarkKind.DARK_OFFICIAL else mark.kind
+    if template_kind not in (MarkKind.OFFICIAL, MarkKind.REVERSED) or mark.pixels is None:
+        return mark
+    polar = analyze_polar(mark.pixels)
+    kind = mark.kind if polar.kind == template_kind else MarkKind.UNKNOWN_SHAPE.value
+    return replace(mark, kind=kind, template_kind=template_kind, polar=polar)
+
+
 def _resolve_red_marks(marks, red, *, red_on_print=None):
     """Recover disconnected inner strokes and independently visible overlapping rings."""
     fragments = set()
@@ -397,7 +478,10 @@ def _resolve_red_marks(marks, red, *, red_on_print=None):
             result.append(mark)
     unknown = set(unknown)
     result.extend(m for i, m in enumerate(marks) if i not in unknown)
-    return sorted(result, key=lambda m: (m.box[1], m.box[0]))
+    # Contrast thresholding can temporarily lose a rim or spoke. Only use
+    # the final ink masks, after fragment recovery and overlap separation.
+    result.sort(key=lambda m: (m.box[1], m.box[0]))
+    return [_cross_check_stamp(mark) for mark in result]
 
 
 def _displaced_print(rgb, ref, mark):
@@ -612,7 +696,10 @@ def read_vote(marks, fields, *, matches_blank=False, compared_blank=False, zones
         assignments.append(hits)
         if mark.kind != MarkKind.OFFICIAL:
             attributed.append(None)
-            uncertain.append(mark.kind)
+            if mark.polar is not None and mark.polar.kind != mark.template_kind:
+                uncertain.append("模板與極座標判讀不一致的印跡")
+            else:
+                uncertain.append(mark.kind)
             continue
         if zones is not None:
             if len(touched) == 1 and shares[touched[0]] >= ZONE_OWN:

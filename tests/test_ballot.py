@@ -74,6 +74,7 @@ class BallotTests(unittest.TestCase):
                                       [MarkKind.OVERLAPPING, MarkKind.OVERLAPPING, MarkKind.OFFICIAL])
                 coverage = np.zeros(rgb.shape[:2], np.uint8)
                 for m in marks:
+                    self.assertEqual(m.polar is None, m.kind == MarkKind.OVERLAPPING)
                     x, y, r, b = m.box
                     coverage[y:b+1, x:r+1] += m.pixels
                 np.testing.assert_array_equal(coverage, rgb[:, :, 0] != 255)
@@ -87,7 +88,10 @@ class BallotTests(unittest.TestCase):
         cv2.line(rgb, (24, 55), (82, 55), ink, 3)
         cv2.circle(rgb, (37, 31), 9, (255, 255, 255), -1)
         cv2.line(rgb, (49, 49), (40, 36), ink, 3)
-        self.assertEqual([m.kind for m in find_marks(Image.fromarray(rgb))], [MarkKind.OFFICIAL])
+        mark, = find_marks(Image.fromarray(rgb))
+        self.assertEqual(mark.kind, MarkKind.OFFICIAL)
+        self.assertEqual(mark.polar.kind, MarkKind.OFFICIAL)
+        self.assertEqual(len(mark.polar.peaks_deg), 3)
 
     def test_detached_spoke_and_faint_red_diameter_on_printed_rule(self):
         def photograph(*, rule=True, stroke=True):
@@ -109,8 +113,10 @@ class BallotTests(unittest.TestCase):
         page, blank = photograph()
         marks = find_marks(page, blank)
         self.assertEqual([m.kind for m in marks], [MarkKind.OFFICIAL])
+        self.assertEqual(marks[0].polar.kind, MarkKind.OFFICIAL)
         reflected = find_marks(ImageOps.mirror(page), ImageOps.mirror(blank))
         self.assertEqual([m.kind for m in reflected], [MarkKind.REVERSED])
+        self.assertEqual(reflected[0].polar.kind, MarkKind.REVERSED)
 
         # Neither a black rule alone nor weak contrast away from print can
         # supply the missing half of a diameter during the second check.

@@ -1,4 +1,5 @@
 """Image preprocessing and registration of a ballot onto its blank template."""
+from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property, lru_cache
 
 import cv2
@@ -21,15 +22,46 @@ def red_ink(rgb):
     return mask, excess
 
 
+def _divide_by_background(gray, background):
+    # Keep the original float32 division and truncation, with one float buffer.
+    np.maximum(background, 1, out=background)
+    flat = np.divide(gray, background, dtype=np.float32)
+    flat *= 255
+    np.clip(flat, 0, 255, out=flat)
+    return flat.astype(np.uint8)
+
+
 def normalize_lighting(gray):
     """Divide out slow changes in paper brightness before comparing ink."""
     k = max(15, round(max(gray.shape) / 70)) | 1
     disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-    background = cv2.GaussianBlur(
-        cv2.morphologyEx(gray, cv2.MORPH_CLOSE, disk), (0, 0), k / 2
-    )
-    flat = gray.astype(np.float32) / np.maximum(background, 1).astype(np.float32) * 255
-    return np.clip(flat, 0, 255).astype(np.uint8)
+    height = gray.shape[0]
+    # Closing is dilation followed by erosion, so each output row depends on
+    # two radii of input above and below it. Discard those margins at joins.
+    margin = k - 1
+    # Limit overlap and avoid thread overhead on small frames.
+    workers = min(6, cv2.getNumThreads(), gray.size // 500_000, height // (4 * margin))
+    if workers < 2 or gray.dtype != np.uint8:
+        closed = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, disk)
+        return _divide_by_background(gray, cv2.GaussianBlur(closed, (0, 0), k / 2))
+
+    bands = [slice(height * i // workers, height * (i + 1) // workers) for i in range(workers)]
+    result = np.empty_like(gray)
+
+    def close_band(rows):
+        top = max(0, rows.start - margin)
+        band = cv2.morphologyEx(gray[top:rows.stop + margin], cv2.MORPH_CLOSE, disk)
+        result[rows] = band[rows.start - top:rows.stop - top]
+
+    def normalize_band(rows):
+        result[rows] = _divide_by_background(gray[rows], background[rows])
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(close_band, bands))
+        # OpenCV already parallelizes the blur. Join first so it sees no seams.
+        background = cv2.GaussianBlur(result, (0, 0), k / 2)
+        list(pool.map(normalize_band, bands))
+    return result
 
 
 def flatten_paper(rgb):

@@ -79,8 +79,9 @@ def compare_blank(path, image, fields):
     page = reference if matches else _paper_image(image)
     if not printed_lines_match(page, reference):
         raise ValueError("請使用尺寸相同且印刷框線已對齊的空白票樣。")
-    if any(mark.kind in (MarkKind.OFFICIAL, MarkKind.REVERSED, MarkKind.OVERLAPPING)
-           for mark in find_marks(reference)):
+    # A disputed template match still disqualifies a reference as blank.
+    stamps = (MarkKind.OFFICIAL, MarkKind.REVERSED, MarkKind.OVERLAPPING)
+    if any((mark.template_kind or mark.kind) in stamps for mark in find_marks(reference)):
         raise ValueError("參考圖上已偵測到圈印，請改用尚未圈選的空白票樣。")
     marks = find_marks(page, reference)
     if fields is None:
@@ -92,6 +93,23 @@ def can_compare_blank(image, active_layout, retake: Retake | None) -> bool:
     return image is not None and active_layout is None and (
         retake is None or retake.code == RetakeCode.ALIGN_FAILED
     )
+
+
+def polar_details(mark: Mark) -> str:
+    result = mark.polar
+    if result is None:
+        return ""
+    if result.kind == mark.template_kind:
+        verdict = "模板與極座標相符"
+    else:
+        finding = result.reason if result.kind == MarkKind.UNKNOWN_SHAPE else result.kind
+        verdict = f"模板判為{mark.template_kind}，極座標判讀不符（{finding}）"
+    parts = [verdict]
+    if result.ring_coverage is not None:
+        parts.append(f"外圈 {result.ring_coverage:.1%}")
+    if result.branch_deg is not None:
+        parts.append(f"夾角 {result.branch_deg:+.1f}°")
+    return "　".join(parts)
 
 
 def review_ballot(

@@ -12,6 +12,7 @@ from ballot_service import (
     can_compare_blank,
     compare_blank,
     detect_with_reference,
+    polar_details,
     prepare_ballot,
     review_ballot,
 )
@@ -141,12 +142,12 @@ class BallotPanel(tk.Frame):
 
         content = tk.Frame(self, bg=PAPER)
         content.pack(fill="both", expand=True)
-        sidebar = tk.Frame(content, bg=PAPER, padx=17, pady=13, width=345)
+        sidebar = tk.Frame(content, bg=PAPER, padx=8, pady=13, width=345)
         sidebar.pack(side="right", fill="y")
         sidebar.pack_propagate(False)
         self.canvas = BallotCanvas(content, font_family=self.font_family, show_annotations=self.show_annotations)
         self.canvas.pack(side="left", fill="both", expand=True)
-        self.build_controls(sidebar)
+        self.build_sidebar(sidebar)
 
     @property
     def photo(self):
@@ -211,6 +212,41 @@ class BallotPanel(tk.Frame):
     def load(self, path):
         self.install_image(path)
 
+    def build_sidebar(self, sidebar):
+        # Reserve the action before allocating space to variable-height details.
+        self.confirm_button = self.button(sidebar, "名單相符，確認判讀", self.confirm, primary=True)
+        body = tk.Frame(sidebar, bg=PAPER)
+        body.pack(fill="both", expand=True)
+        view = self.sidebar_view = tk.Canvas(body, bg=PAPER, highlightthickness=0)
+        scroll = ttk.Scrollbar(body, orient="vertical", command=view.yview)
+        view.pack(fill="both", expand=True)
+        controls = tk.Frame(view, bg=PAPER)
+        window = view.create_window(0, 0, anchor="nw", window=controls)
+
+        def update_scroll(first, last):
+            scroll.set(first, last)
+            if float(first) == 0 and float(last) == 1:
+                scroll.pack_forget()
+            elif not scroll.winfo_manager():
+                scroll.pack(side="right", fill="y", before=view)
+
+        view.configure(yscrollcommand=update_scroll)
+        view.bind("<Configure>", lambda e: view.itemconfigure(window, width=e.width))
+        controls.bind("<Configure>", lambda _: view.configure(scrollregion=view.bbox(window)))
+        self.build_controls(controls)
+
+        # The two listboxes keep their own wheel bindings.
+        def scroll_details(event):
+            up = event.num == 4 or event.delta > 0
+            view.yview_scroll(-1 if up else 1, "units")
+
+        x11 = self.tk.call("tk", "windowingsystem") == "x11"
+        for widget in (view, controls, *controls.winfo_children()):
+            widget.bind("<MouseWheel>", scroll_details)
+            if x11:
+                widget.bind("<Button-4>", scroll_details)
+                widget.bind("<Button-5>", scroll_details)
+
     def build_controls(self, parent):
         heading = tk.Frame(parent, bg=PAPER)
         heading.pack(fill="x")
@@ -236,6 +272,8 @@ class BallotPanel(tk.Frame):
         mark_scroll.pack(side="right", fill="y")
         self.mark_list.pack(fill="x", expand=True)
         self.mark_list.bind("<<ListboxSelect>>", self.focus_mark)
+        self.polar_label = self.label(parent, "", 9, MUTED, wrap=305)
+        self.polar_label.pack_forget()
         ttk.Separator(parent).pack(fill="x", pady=8)
         self.label(parent, "候選人欄位", 12, TEXT, bold=True)
         list_frame = tk.Frame(parent, bg=PAPER)
@@ -246,9 +284,6 @@ class BallotPanel(tk.Frame):
         self.listbox.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         self.listbox.pack(side="left", fill="x", expand=True)
-        confirmation = tk.Frame(parent, bg=PAPER)
-        confirmation.pack(fill="x")
-        self.confirm_button = self.button(confirmation, "名單相符，確認判讀", self.confirm, primary=True)
         ttk.Separator(parent).pack(fill="x", pady=7)
         self.label(parent, "圖樣相符只表示外觀吻合。工具是否由選委會製備及選票效力，仍須由選務人員核實。",
                    9, MUTED, wrap=303, pady=4)
@@ -356,6 +391,8 @@ class BallotPanel(tk.Frame):
             retake=self.retake,
         )
         self.result = summary.reading
+        self.sidebar_view.yview_moveto(0)
+        self.polar_label.pack_forget()
         self.mark_list.delete(0, "end")
         for item in summary.mark_items:
             self.mark_list.insert("end", item)
@@ -367,7 +404,7 @@ class BallotPanel(tk.Frame):
         self.reason.set(summary.reason)
         self.mark_summary.set(summary.mark_summary)
         if summary.can_confirm:
-            self.confirm_button.pack(fill="x", pady=5)
+            self.confirm_button.pack(side="bottom", before=self.sidebar_view.master, fill="x", padx=9, pady=5)
         else:
             self.confirm_button.pack_forget()
         self.status_label.configure(fg=COLORS.get(self.state.get(), MUTED))
@@ -383,9 +420,15 @@ class BallotPanel(tk.Frame):
 
     def focus_mark(self, _event):
         selection = self.mark_list.curselection()
+        self.polar_label.pack_forget()
         if not selection:
             return
-        self.canvas.focus_box(self.marks[selection[0]].box)
+        mark = self.marks[selection[0]]
+        detail = polar_details(mark)
+        if detail:
+            self.polar_label.configure(text=detail)
+            self.polar_label.pack(after=self.mark_list.master, fill="x")
+        self.canvas.focus_box(mark.box)
         self.show_annotations.set(True)
         self.render()
 
