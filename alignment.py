@@ -129,6 +129,15 @@ def _template_plane(size, pixels, *, luminance=False):
     return _luminance(rgb) if luminance else flatten_paper(rgb)
 
 
+@lru_cache(maxsize=1)
+def _ambiguous_scan_orientation(size, pixels):
+    # The identity shortcut and the identity ECC seed rely on the same dark
+    # edges. Faint lettering may be visible to ORB but absent from those edges.
+    blank = _template_plane(size, pixels)
+    turns = (1, 2, 3) if size[0] == size[1] else (2,)
+    return any(edge_agreement(blank, np.rot90(blank, turn), tolerance=1) >= .97 for turn in turns)
+
+
 def _orb_features(gray):
     return cv2.ORB_create(6000).detectAndCompute(gray, None)
 
@@ -293,10 +302,11 @@ def _rule_homography(image, template):
     near = cv2.dilate(_print_contrast(image), np.ones((5, 5), np.uint8))
     # Both contours have the same winding, but the camera's top-left corner
     # can correspond to any of the four template corners after rotation.
-    targets = [np.roll(frame, shift, axis=0) for frame in image_frames for shift in range(4)]
+    targets = [(shift, np.roll(frame, shift, axis=0)) for frame in image_frames for shift in range(4)]
+    scores = [0] * 4
     best_score, best = 0, None
     for source in _rule_frames(template):
-        for target in targets:
+        for shift, target in targets:
             matrix = cv2.getPerspectiveTransform(source, target)
             coords = cv2.perspectiveTransform(points, matrix).reshape(-1, 2)
             xx, yy = np.rint(coords).astype(np.int64).T
@@ -304,8 +314,14 @@ def _rule_homography(image, template):
                 (xx >= 0) & (xx < image.shape[1]) & (yy >= 0) & (yy < image.shape[0])
             )
             score = np.count_nonzero(near[yy[inside], xx[inside]] > 16)
+            scores[shift] = max(scores[shift], score)
             if score > best_score:
                 best_score, best = score, matrix
+    # Different cells may confirm the same orientation. If another rotation
+    # is within the 3% print tolerance, let features decide instead of using
+    # contour order to assign candidate columns.
+    if best_score - sorted(scores)[-2] <= .03 * len(points):
+        return None
     return best
 
 
@@ -458,24 +474,35 @@ def _warp_reference(size, pixels):
     return printed_red, print_band, support, weights, _print_contrast(reference)
 
 
-def _refine_paper_warp(rgb, size, pixels, planar, zones, min_score, paper=None):
+def _neutral_print(image, printed_red):
+    # Keep red detail from the template (including portraits), but exclude
+    # added stamps from both sides of the local-warp improvement test.
+    gray = _luminance(image)
+    gray[(red_ink(image)[0] != 0) & (printed_red == 0)] = 255
+    return gray
+
+
+def _refine_paper_warp(rgb, size, pixels, planar, zones, min_score, paper=None, *, page_print=None):
     w, h = size
     if min(h, w) < 64:
         return planar
-    flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
-    page = cv2.warpPerspective(rgb, planar.matrix, (w, h), flags=flags, borderValue=(255, 255, 255))
-    # A color template may have been printed in grayscale. Keep its portrait
-    # detail in both versions; suppress added red ink elsewhere on the page.
     printed_red, print_band, support, weights, contrast = _warp_reference(size, pixels)
-
-    def neutral_print(image):
-        gray = _luminance(image)
-        gray[(red_ink(image)[0] != 0) & (printed_red == 0)] = 255
-        return gray
+    baseline = planar.score
+    if page_print is None:
+        # The fallback solver scores a different plane. Recheck its fit on
+        # the same neutral print used to verify the corrected image.
+        flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+        page = cv2.warpPerspective(rgb, planar.matrix, size, flags=flags, borderValue=(255, 255, 255))
+        page_print = _neutral_print(page, printed_red)
+        mask = paper if paper is not None else np.full(rgb.shape[:2], 255, np.uint8)
+        covered = cv2.warpPerspective(mask, planar.matrix, size, flags=flags) == 255
+        baseline = _contrast_agreement(contrast, _print_contrast(page_print), _printed_paper(covered, paper))
+        if baseline > .98:
+            return planar
 
     solver = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
     solver.setFinestScale(1)
-    flow = solver.calc(print_band, _print_distance(neutral_print(page)), None)
+    flow = solver.calc(print_band, _print_distance(page_print), None)
     # Unprinted interiors have no motion evidence. Interpolate their geometry
     # from the surrounding print so the shape of an added seal is preserved.
     missing = (weights < .08).astype(np.uint8)
@@ -508,9 +535,9 @@ def _refine_paper_warp(rgb, size, pixels, planar, zones, min_score, paper=None):
             return planar
         visible &= coverage == 255
     corrected = cv2.remap(rgb, camera, None, cv2.INTER_LINEAR, borderValue=(255, 255, 255))
-    score = _contrast_agreement(contrast, _print_contrast(neutral_print(corrected)),
+    score = _contrast_agreement(contrast, _print_contrast(_neutral_print(corrected, printed_red)),
                                 _printed_paper(visible, paper))
-    if score < max(.97, min_score, planar.score + .02):
+    if score < max(.97, min_score, baseline + .02):
         return planar
     return Alignment(Image.fromarray(corrected), planar.matrix, score,
                      f"已依局部印刷框線校正，框線吻合 {score:.0%}。", offsets=offsets)
@@ -622,13 +649,72 @@ def isolate_paper(rgb):
     return cleaned, mask
 
 
+def _track_printed_corners(reference, scene, seed):
+    """Correct the extrapolation from a single frame using widely spaced print."""
+    corners = cv2.goodFeaturesToTrack(reference, 600, .01, 12)
+    if corners is None or len(corners) < 12:
+        return None
+    page = cv2.warpPerspective(scene, seed, reference.shape[::-1],
+                               flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=255)
+    page = normalize_lighting(cv2.medianBlur(page, 3))
+    tracked, status, error = cv2.calcOpticalFlowPyrLK(reference, page, corners, None)
+    good = (status.ravel() != 0) & (error.ravel() < 80)
+    if good.sum() < 12:
+        return None
+    correction, inliers = cv2.findHomography(corners[good], tracked[good], cv2.RANSAC, 4)
+    if correction is None or inliers.sum() < 12:
+        return None
+    support = corners[good][inliers.ravel() != 0]
+    if cv2.contourArea(cv2.convexHull(support)) < .15 * reference.size:
+        return None
+    return seed @ correction
+
+
+def _align_by_rules(rgb, template, pixels, min_score, zones, paper):
+    """Return only a verified frame-based fit. None requests the original solver."""
+    scene, _ = _scaled(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
+    reference = np.asarray(template.convert("L"))
+    seed = _rule_homography(scene, reference)
+    if seed is None:
+        return None
+    estimate = _track_printed_corners(reference, scene, seed)
+    if estimate is None:
+        return None
+    # cv2.resize maps pixel centres. Account for rounding on each axis separately.
+    sx, sy = rgb.shape[1] / scene.shape[1], rgb.shape[0] / scene.shape[0]
+    matrix = np.array([[sx, 0, (sx - 1) / 2], [0, sy, (sy - 1) / 2], [0, 0, 1]]) @ estimate
+    if not _inside_camera(matrix, template.size, rgb.shape[1::-1]):
+        return None
+    flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+    visible = np.ones(reference.shape, bool)
+    if paper is not None:
+        coverage = cv2.warpPerspective(paper, matrix, template.size, flags=flags)
+        if not _paper_covers(coverage, zones):
+            return None
+        visible = _printed_paper(coverage == 255, paper)
+
+    # Judge the original camera pixels across the whole form, including print
+    # outside the matched cell. A small tracking residual alone is insufficient.
+    page = cv2.warpPerspective(rgb, matrix, template.size, flags=flags)
+    printed_red, _, _, _, contrast = _warp_reference(template.size, pixels)
+    page_print = _neutral_print(page, printed_red)
+    score = _contrast_agreement(contrast, _print_contrast(page_print), visible)
+    if score >= max(.97, min_score):
+        return Alignment(Image.fromarray(page), matrix, score, f"已依印刷框線定位，框線吻合 {score:.0%}。")
+    if .75 <= score < .97:
+        planar = Alignment(None, matrix, score, "")
+        result = _refine_paper_warp(rgb, template.size, pixels, planar, zones, min_score, paper,
+                                    page_print=page_print)
+        if result.ok:
+            return result
+    return None
+
+
 def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None):
     """Warp a scanned ballot into the template's pixel grid.
 
-    Uses ORB feature matching (robust to large shifts, rotation and scale)
-    followed by ECC refinement (sub-pixel), on lighting-flattened grey images
-    with red ink removed so the votes themselves do not steer the fit. The
-    scan must cover every nonzero zone pixel (the whole template if omitted).
+    Try printed frames and sparse corner tracking before ORB and ECC.
+    The scan must cover every nonzero zone pixel (the whole template if omitted).
     """
     original = np.asarray(image.convert("RGB"))
     if zones is not None and zones.shape != (template.height, template.width):
@@ -658,11 +744,16 @@ def align_to_template(image, template, min_score=ALIGN_MIN_SCORE, *, zones=None)
 def _align_page(rgb, template, min_score, zones, paper):
     image_size = rgb.shape[1::-1]
     pixels = (template if template.mode == "RGB" else template.convert("RGB")).tobytes()
-    flat_image = flatten_paper(rgb)
     flat_template = _template_plane(template.size, pixels)
-    if image_size == template.size:
+    flat_image = None
+    # An exact blank contains no added marks whose ownership could change.
+    use_identity = image_size == template.size and (
+        not _ambiguous_scan_orientation(template.size, pixels) or rgb.tobytes() == pixels
+    )
+    if use_identity:
         # Most scans from a fixed scanner are already registered: keep the
         # original pixels (no resampling blur) when the printing lines up.
+        flat_image = flatten_paper(rgb)
         score = edge_agreement(flat_template, flat_image, tolerance=1)
         if (
             score >= max(0.99, min_score)
@@ -674,6 +765,16 @@ def _align_page(rgb, template, min_score, zones, paper):
                 score,
                 f"影像已與空白票樣對齊，印刷框線吻合 {score:.0%}。",
             )
+    try:
+        result = _align_by_rules(rgb, template, pixels, min_score, zones, paper)
+    except cv2.error:
+        # Degenerate frames or a failed optical-flow solve are not fatal.
+        result = None
+    if result is not None:
+        return result
+
+    if flat_image is None:
+        flat_image = flatten_paper(rgb)
     flat = _RegistrationPlane(flat_image, flat_template)
 
     @lru_cache(maxsize=1)
@@ -723,12 +824,14 @@ def _align_page(rgb, template, min_score, zones, paper):
                 if corrected.offsets is not None:
                     return corrected
 
-    result = _align_once(rgb, flat, luminance_plane, min_score, zones, sample, try_local, paper)
+    result = _align_once(rgb, flat, luminance_plane, min_score, zones, sample, try_local, paper,
+                         use_identity=use_identity)
     if used_sampling and not (result.ok and result.score >= min(1.0, min_score + .01)
                               and _inside_camera(result.matrix, template.size, image_size)):
         # Recheck uncertain sampled fits from the original seeds.
         used_sampling = False
-        result = _align_once(rgb, flat, luminance_plane, min_score, zones, None, try_local, paper)
+        result = _align_once(rgb, flat, luminance_plane, min_score, zones, None, try_local, paper,
+                             use_identity=use_identity)
     # Only refine an identifiable, imperfect planar fit. Clipped photographs
     # and unrelated forms must not acquire a new candidate area by warping.
     if result.matrix is not None and not result.incomplete and .75 <= result.score < .97:
@@ -786,11 +889,12 @@ def _confirm_sampled_fit(flat, seed, first, corners, verify, zones):
     return Alignment(None, matrix, score, "")
 
 
-def _align_once(rgb, flat, luminance_plane, min_score, zones, sample_ecc, try_local, paper):
+def _align_once(rgb, flat, luminance_plane, min_score, zones, sample_ecc, try_local, paper, *,
+                use_identity=False):
     h, w = flat.template.shape
     same_size = rgb.shape[:2] == (h, w)
     candidates = []
-    if same_size:
+    if use_identity:
         candidates.append(np.eye(3))
     found = flat.seed(_feature_homography)
     if found is not None:

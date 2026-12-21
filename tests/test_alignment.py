@@ -3,13 +3,21 @@ from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 import alignment
 from alignment import align_to_template
+from ballot_service import prepare_ballot
 from layout import load_layout
-from models import Alignment
+from models import Alignment, Layout, VoteStatus
 from tests.helpers import LAYOUT, photograph
+
+
+def stamp(page, x, y, radius=29, thickness=3):
+    ink = (165, 30, 40)
+    cv2.circle(page, (x, y), radius, ink, thickness)
+    cv2.line(page, (x - radius, y), (x + radius, y), ink, thickness)
+    cv2.line(page, (x, y), (x - round(.55 * radius), y - round(.83 * radius)), ink, thickness)
 
 
 class AlignmentTests(unittest.TestCase):
@@ -19,9 +27,134 @@ class AlignmentTests(unittest.TestCase):
 
     def test_registered_scan_keeps_original_pixels(self):
         page = self.layout.template.copy()
-        result = align_to_template(page, self.layout.template)
+        with patch.object(alignment, "_align_by_rules") as rules:
+            result = align_to_template(page, self.layout.template)
+        rules.assert_not_called()
         self.assertTrue(result.ok)
         self.assertTrue(np.array_equal(np.asarray(result.image), np.asarray(page)))
+
+    def test_printed_frames_align_rotated_photos_without_orb_or_ecc(self):
+        template = self.layout.template
+        quad = [(97, 85), (1115, 60), (1030, 730), (148, 711)]
+        photo, camera = photograph(template, quad, (1231, 803))
+        points = np.float32([[[480, 110], [605, 680], [795, 110], [920, 680]]])
+        expected = cv2.perspectiveTransform(points, camera)
+        for turns in range(4):
+            with (self.subTest(turns=turns),
+                  patch.object(alignment, "_feature_homography", side_effect=AssertionError("ORB")),
+                  patch.object(cv2, "findTransformECC", side_effect=AssertionError("ECC"))):
+                result = align_to_template(photo, template, zones=self.layout.labels)
+                self.assertTrue(result.ok, result.message)
+                self.assertGreaterEqual(result.score, .97)
+                observed = alignment.project_points(points, result.matrix, result.offsets)
+                np.testing.assert_allclose(observed, expected, atol=1.5)
+            x, y = expected[0].T
+            expected = np.stack((y, photo.width - 1 - x), axis=-1)[None]
+            photo = photo.transpose(Image.Transpose.ROTATE_90)
+
+    @staticmethod
+    def symmetric_grid(*, print_names=True):
+        page = np.full((601, 901, 3), 255, np.uint8)
+        labels = np.zeros(page.shape[:2], np.uint8)
+        for x in range(50, 851, 200):
+            cv2.line(page, (x, 50), (x, 550), (0, 0, 0), 3)
+        for y in range(50, 551, 100):
+            cv2.line(page, (50, y), (850, y), (0, 0, 0), 3)
+        names = ("Alan", "Bob", "Carol", "Dan")
+        for i, name in enumerate(names):
+            x = 50 + 200 * i
+            labels[55:546, x + 5:x + 196] = i + 1
+            if print_names:
+                cv2.putText(page, name, (x + 35, 120), cv2.FONT_HERSHEY_SIMPLEX, 1, (180,) * 3)
+        return Layout(names, labels, Image.fromarray(page))
+
+    def test_symmetric_grid_cannot_reverse_candidate_ownership(self):
+        # The faint names distinguish the two directions for ORB, but the
+        # printed rules alone match equally well after a half turn.
+        layout = self.symmetric_grid()
+        page = np.array(layout.template)
+        stamp(page, 150, 200, 24, 2)
+        for margin in (50, 0):
+            photo = Image.fromarray(cv2.flip(page, -1))
+            if margin:
+                photo = ImageOps.expand(photo, margin, "white")
+            with (self.subTest(margin=margin),
+                  patch.object(alignment, "_feature_homography", wraps=alignment._feature_homography) as orb):
+                ballot = prepare_ballot(photo, layout)
+                self.assertEqual(ballot.summary.reading.owners, ("Alan",))
+                self.assertEqual(ballot.summary.state, VoteStatus.VALID)
+                self.assertTrue(orb.called)
+
+    def test_symmetric_grid_without_direction_evidence_only_keeps_exact_blank(self):
+        layout = self.symmetric_grid(print_names=False)
+        blank = prepare_ballot(layout.template.copy(), layout)
+        self.assertTrue(blank.matches_blank)
+        page = np.array(layout.template)
+        stamp(page, 150, 200, 24, 2)
+        with patch.object(alignment, "_feature_homography", return_value=None):
+            ballot = prepare_ballot(Image.fromarray(page), layout)
+        self.assertIsNotNone(ballot.retake)
+        self.assertFalse(ballot.summary.reading.owners)
+
+    def test_added_stamps_cannot_trigger_local_warp_on_a_flat_page(self):
+        page = np.array(self.layout.template)
+        for x in (540, 700):
+            stamp(page, x, 142)
+        photo, _ = photograph(Image.fromarray(page), [(97, 85), (1115, 60), (1030, 730), (148, 711)],
+                              (1231, 803))
+        with patch.object(alignment, "_refine_paper_warp", wraps=alignment._refine_paper_warp) as warp:
+            ballot = prepare_ballot(photo, self.layout)
+        self.assertFalse(warp.called)
+        self.assertIsNone(ballot.offsets)
+        self.assertGreater(ballot.alignment.score, .99)
+        self.assertEqual(ballot.summary.reading.owners, self.layout.names[:2])
+
+    def test_fallback_cannot_count_ink_removal_as_a_warp_improvement(self):
+        template = self.layout.template
+        page = np.array(template)
+        for x in (540, 700):
+            stamp(page, x, 142)
+        # The fallback's earlier score included the two stamps. No geometric
+        # correction can improve the neutral print on this exact grid.
+        planar = Alignment(Image.fromarray(page), np.eye(3), .95, "")
+        result = alignment._refine_paper_warp(page, template.size, template.tobytes(),
+                                              planar, self.layout.labels, .85)
+        self.assertIs(result, planar)
+
+    def test_rule_failure_retries_original_solver_on_unmodified_photo(self):
+        template = self.layout.template
+        photo, _ = photograph(template, [(97, 85), (1115, 60), (1030, 730), (148, 711)], (1231, 803))
+        with patch.object(alignment, "_align_by_rules", return_value=None):
+            original = align_to_template(photo, template, zones=self.layout.labels)
+        self.assertTrue(original.ok)
+        for failure in ("no frame", "tracking error", "weak print", "failed warp"):
+            with self.subTest(failure=failure):
+                if failure == "no frame":
+                    fault = patch.object(alignment, "_rule_homography", return_value=None)
+                elif failure == "tracking error":
+                    fault = patch.object(cv2, "calcOpticalFlowPyrLK", side_effect=cv2.error("tracking"))
+                else:
+                    score = .70 if failure == "weak print" else .86
+                    fault = patch.object(alignment, "_contrast_agreement", return_value=score)
+                with (fault, patch.object(alignment, "_refine_paper_warp", side_effect=lambda *a, **kw: a[3]) as warp,
+                      patch.object(alignment, "_feature_homography", wraps=alignment._feature_homography) as orb):
+                    result = align_to_template(photo, template, zones=self.layout.labels)
+                self.assertTrue(orb.called)
+                self.assertEqual(warp.called, failure == "failed warp")
+                self.assertTrue(result.ok, result.message)
+                np.testing.assert_array_equal(result.image, original.image)
+
+    def test_frame_fit_cannot_accept_a_clipped_candidate_or_lower_requested_score(self):
+        template = self.layout.template
+        photo, _ = photograph(template, [(97, 85), (1115, 60), (1030, 730), (148, 711)], (1231, 803))
+        clipped = photo.crop((0, 0, 780, photo.height))
+        result = align_to_template(clipped, template, zones=self.layout.labels)
+        self.assertFalse(result.ok)
+        self.assertTrue(result.incomplete)
+        with patch.object(alignment, "_contrast_agreement", return_value=.98):
+            fit = alignment._align_by_rules(np.asarray(photo), template, template.tobytes(),
+                                            .99, self.layout.labels, None)
+        self.assertIsNone(fit)
 
     def test_registered_scan_preserves_a_printed_outer_frame(self):
         scan = np.full((260, 400, 3), 255, np.uint8)
