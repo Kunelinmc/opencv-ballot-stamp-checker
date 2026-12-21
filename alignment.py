@@ -1,6 +1,6 @@
 """Image preprocessing and registration of a ballot onto its blank template."""
 from concurrent.futures import ThreadPoolExecutor
-from functools import cached_property, lru_cache
+from functools import cached_property, lru_cache, partial
 
 import cv2
 import numpy as np
@@ -15,10 +15,11 @@ _MESH_STEP = 16  # template pixels between displacement samples
 
 def red_ink(rgb):
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    red = (hsv[:, :, 0] < 13) | (hsv[:, :, 0] >= 167)
-    r = rgb[:, :, 0].astype(np.int16)
-    excess = r - np.maximum(rgb[:, :, 1], rgb[:, :, 2])
-    mask = (red & (excess >= 17) & (hsv[:, :, 1] >= 22)).astype(np.uint8)
+    red = cv2.inRange(hsv, (0, 22, 0), (12, 255, 255))
+    red |= cv2.inRange(hsv, (167, 22, 0), (179, 255, 255))
+    r, g, b = cv2.split(rgb)
+    excess = cv2.subtract(r, cv2.max(g, b), dtype=cv2.CV_16S)
+    mask = red & (excess >= 17)
     return mask, excess
 
 
@@ -40,7 +41,7 @@ def normalize_lighting(gray):
     # two radii of input above and below it. Discard those margins at joins.
     margin = k - 1
     # Limit overlap and avoid thread overhead on small frames.
-    workers = min(6, cv2.getNumThreads(), gray.size // 500_000, height // (4 * margin))
+    workers = min(12, cv2.getNumThreads(), gray.size // 500_000, height // (4 * margin))
     if workers < 2 or gray.dtype != np.uint8:
         closed = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, disk)
         return _divide_by_background(gray, cv2.GaussianBlur(closed, (0, 0), k / 2))
@@ -160,19 +161,31 @@ def _corner_shift(corners, before, after):
     return np.linalg.norm(delta, axis=-1).max()
 
 
-def _sampled_ecc(scene, template, matrix, criteria):
-    # Decimate both grids at pixel centres 0, 2, 4, ... even for odd dimensions.
-    sampled_template = cv2.GaussianBlur(template, (5, 5), 0)[::2, ::2].copy()
-    sampled_scene = cv2.GaussianBlur(scene, (5, 5), 0)[::2, ::2].copy()
-    down, up = np.diag([.5, .5, 1.]), np.diag([2., 2., 1.])
+def _coarse_ecc(scene, template, matrix, criteria, phase):
+    # The confirmation pass starts from the original seed on the interleaved
+    # grid (1, 3, 5, ...). Account for its origin on both sides of the warp.
+    def sample(image):
+        # pyrDown applies the same 5x5 kernel at even pixel centres only.
+        if phase == 0:
+            return cv2.pyrDown(image)
+        return cv2.GaussianBlur(image, (5, 5), 0)[phase::2, phase::2].copy()
+
+    sampled_template, sampled_scene = sample(template), sample(scene)
+    up = np.float64([[2, 0, phase], [0, 2, phase], [0, 0, 1]])
+    down = np.linalg.inv(up)
     start = (down @ matrix @ up).astype(np.float32)
-    _, coarse = cv2.findTransformECC(
+    correlation, coarse = cv2.findTransformECC(
         sampled_template, sampled_scene, start, cv2.MOTION_HOMOGRAPHY, criteria, None, 1
     )
-    estimate = up @ coarse @ down
+    return up @ coarse @ down, correlation
+
+
+def _sampled_ecc(scene, template, matrix, criteria, *, phase=0, estimate=None):
+    if estimate is None:
+        estimate, _ = _coarse_ecc(scene, template, matrix, criteria, phase)
     _, refined = cv2.findTransformECC(
         template, scene, estimate.astype(np.float32), cv2.MOTION_HOMOGRAPHY,
-        (criteria[0], 2, criteria[2]), None, 5
+        criteria if phase else (criteria[0], 2, criteria[2]), None, 5
     )
     # Check the correction across the sheet: a small translation at its centre
     # can still move a distant candidate column by several camera pixels.
@@ -193,19 +206,29 @@ def _seed_correlation(scene, template, matrix):
     return cv2.computeECC(sample, observed)
 
 
-def _refine_ecc(small_image, small_template, matrix, sample_ecc=_sampled_ecc, *, dense_results=None):
+_ECC_CRITERIA = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 50, 3e-5)
+_STRONG_ECC = .90
+
+
+def _ecc_input(gray):
+    return cv2.GaussianBlur(gray, (5, 5), 0).astype(np.float32)
+
+
+def _refine_ecc(small_image, small_template, matrix, sample_ecc=_sampled_ecc, *,
+                dense_results=None, inputs=None):
     # The dense retry uses this same image pair, seed and stopping criteria.
     dense_start = matrix.astype(np.float32)
     key = dense_start.tobytes()
     if dense_results is not None and key in dense_results:
         return dense_results[key]
-    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 50, 1e-5)
-    template = cv2.GaussianBlur(small_template, (5, 5), 0).astype(np.float32)
-    scene = cv2.GaussianBlur(small_image, (5, 5), 0).astype(np.float32)
+    criteria = _ECC_CRITERIA
+    if inputs is None:
+        inputs = _ecc_input(small_image), _ecc_input(small_template)
+    scene, template = inputs
     # Keep at least 128 samples per template axis. Correlation selects a solver
     # only; the full-resolution print and coverage tests decide acceptance.
     if (sample_ecc is not None and min(template.shape) >= 256
-            and _seed_correlation(small_image, small_template, matrix) < .90):
+            and _seed_correlation(small_image, small_template, matrix) < _STRONG_ECC):
         try:
             refined = sample_ecc(scene, template, matrix, criteria)
         except cv2.error:
@@ -324,22 +347,57 @@ class _RegistrationPlane:
         self.small_template, self.template_scale = _scaled(template)
         self._seeds = {}
         self._dense_results = {}
+        self._confirmation = {}
+        self.preview_inputs = None
 
     def seed(self, estimate):
         if estimate not in self._seeds:
             self._seeds[estimate] = estimate(self.small_image, self.small_template)
         return self._seeds[estimate]
 
-    def refine(self, start, sample_ecc):
+    def refine(self, start, sample_ecc, *, require_solution=False):
+        # Hand off the preview's blurred images to the next solve on this
+        # plane, then release them before the full-resolution paper warp.
+        inputs, self.preview_inputs = self.preview_inputs, None
         small = _refine_ecc(self.small_image, self.small_template, start, sample_ecc,
-                            dense_results=self._dense_results)
+                            dense_results=self._dense_results, inputs=inputs)
+        # _refine_ecc returns the original seed on solver failure. It can
+        # still seed the ordinary search, but cannot confirm another fit.
+        if require_solution and small is start:
+            return None
+        return self.to_camera(small)
+
+    def to_camera(self, small):
         to_image = np.diag([1 / self.image_scale, 1 / self.image_scale, 1.0])
         to_small = np.diag([self.template_scale, self.template_scale, 1.0])
         return to_image @ small @ to_small
 
+    def confirm(self, seed):
+        # The preliminary and final checks use the same independent grid.
+        key = seed.tobytes()
+        if key in self._confirmation:
+            return self._confirmation[key]
+        matrix = self.refine(seed, partial(_sampled_ecc, phase=1), require_solution=True)
+        if matrix is not None:
+            self._confirmation[key] = matrix
+        return matrix
+
     @cached_property
     def print_contrast(self):
         return _print_contrast(self.template)
+
+    def verify(self, matrix, paper):
+        flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+        size = self.template.shape[::-1]
+        gray = cv2.warpPerspective(self.image, matrix, size, flags=flags, borderValue=255)
+        coverage = cv2.warpPerspective(
+            np.full(self.image.shape, 255, np.uint8) if paper is None else paper,
+            matrix, size, flags=flags, borderValue=0,
+        )
+        visible = coverage == 255
+        score = _contrast_agreement(self.print_contrast, _print_contrast(gray),
+                                    _printed_paper(visible, paper))
+        return score, visible
 
 
 def _inside_camera(matrix, template_size, image_size):
@@ -383,38 +441,47 @@ def _paper_covers(coverage, zones):
     return np.all(cv2.dilate(coverage, np.ones((5, 5), np.uint8)) == 255)
 
 
-def _refine_paper_warp(rgb, template, planar, zones, min_score, paper=None):
-    h, w = template.shape[:2]
+def _mesh_average(values):
+    return cv2.GaussianBlur(values, (0, 0), _MESH_STEP)[::_MESH_STEP, ::_MESH_STEP]
+
+
+@lru_cache(maxsize=1)
+def _warp_reference(size, pixels):
+    """Reuse only the blank's lighting, printed strokes and mesh weights."""
+    w, h = size
+    template = np.frombuffer(pixels, np.uint8).reshape(h, w, 3)
+    printed_red = cv2.dilate(red_ink(template)[0], np.ones((11, 11), np.uint8))
+    reference = _template_plane(size, pixels, luminance=True)
+    print_band = _print_distance(reference)
+    support = (print_band < 255).astype(np.float32)
+    weights = _mesh_average(support).copy()
+    return printed_red, print_band, support, weights, _print_contrast(reference)
+
+
+def _refine_paper_warp(rgb, size, pixels, planar, zones, min_score, paper=None):
+    w, h = size
     if min(h, w) < 64:
         return planar
     flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
     page = cv2.warpPerspective(rgb, planar.matrix, (w, h), flags=flags, borderValue=(255, 255, 255))
     # A color template may have been printed in grayscale. Keep its portrait
     # detail in both versions; suppress added red ink elsewhere on the page.
-    printed_red = cv2.dilate(red_ink(template)[0], np.ones((11, 11), np.uint8))
+    printed_red, print_band, support, weights, contrast = _warp_reference(size, pixels)
 
     def neutral_print(image):
         gray = _luminance(image)
         gray[(red_ink(image)[0] != 0) & (printed_red == 0)] = 255
         return gray
 
-    reference = _luminance(template)
     solver = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
     solver.setFinestScale(1)
-    print_band = _print_distance(reference)
     flow = solver.calc(print_band, _print_distance(neutral_print(page)), None)
     # Unprinted interiors have no motion evidence. Interpolate their geometry
     # from the surrounding print so the shape of an added seal is preserved.
-    support = (print_band < 255).astype(np.float32)
-
-    def mesh_average(values):
-        return cv2.GaussianBlur(values, (0, 0), _MESH_STEP)[::_MESH_STEP, ::_MESH_STEP]
-
-    weights = mesh_average(support)
     missing = (weights < .08).astype(np.uint8)
     if missing.all():
         return planar
-    offsets = mesh_average(flow * support[..., None]) / np.maximum(weights[..., None], .01)
+    offsets = _mesh_average(flow * support[..., None]) / np.maximum(weights[..., None], .01)
     offsets = cv2.merge([cv2.inpaint(axis, missing, 3, cv2.INPAINT_NS) for axis in cv2.split(offsets)])
     if not np.isfinite(offsets).all() or np.abs(offsets).max() > .05 * min(h, w):
         return planar
@@ -441,7 +508,7 @@ def _refine_paper_warp(rgb, template, planar, zones, min_score, paper=None):
             return planar
         visible &= coverage == 255
     corrected = cv2.remap(rgb, camera, None, cv2.INTER_LINEAR, borderValue=(255, 255, 255))
-    score = _contrast_agreement(_print_contrast(reference), _print_contrast(neutral_print(corrected)),
+    score = _contrast_agreement(contrast, _print_contrast(neutral_print(corrected)),
                                 _printed_paper(visible, paper))
     if score < max(.97, min_score, planar.score + .02):
         return planar
@@ -614,18 +681,19 @@ def _align_page(rgb, template, min_score, zones, paper):
         return _RegistrationPlane(_luminance(rgb), _template_plane(template.size, pixels, luminance=True))
 
     used_sampling = False
+    preview_seed = estimate = None
 
     def sample(scene, reference, matrix, criteria):
         nonlocal used_sampling
         # Use dense ECC directly when the seed already puts the page at the frame edge.
         if not _inside_camera(matrix, reference.shape[::-1], scene.shape[::-1]):
             return None
-        refined = _sampled_ecc(scene, reference, matrix, criteria)
+        refined = _sampled_ecc(scene, reference, matrix, criteria,
+                               estimate=estimate if matrix is preview_seed else None)
         if refined is not None:
             used_sampling = True
         return refined
 
-    reference = np.frombuffer(pixels, np.uint8).reshape(template.height, template.width, 3)
     local_results = {}
 
     def try_local(planar, *, allow_sampled=False):
@@ -635,9 +703,25 @@ def _align_page(rgb, template, min_score, zones, paper):
         # A dense retry can recreate the same matrix. The score also affects acceptance.
         candidate = (planar.score, tuple(planar.matrix.flat))
         if candidate not in local_results:
-            result = _refine_paper_warp(rgb, reference, planar, zones, min_score, paper)
+            result = _refine_paper_warp(rgb, template.size, pixels, planar, zones, min_score, paper)
             local_results[candidate] = result if result.offsets is not None else None
         return local_results[candidate] or planar
+
+    # On fully framed photographs the first dense fit may only be used to
+    # check a second, independently converged fit. Try that check directly
+    # with the coarse estimate. Never return the coarse transform itself.
+    if paper is not None and image_size != template.size:
+        preview_seed = flat.seed(_feature_homography)
+        estimate, correlation = _preview_ecc(flat, preview_seed)
+        # A strong coarse match usually passes the ordinary edge check.
+        # Reuse its estimate there without building a full luminance plane.
+        if estimate is not None and correlation < _STRONG_ECC:
+            confirmed = _verify_preview(flat, preview_seed, estimate, luminance_plane,
+                                        paper, zones, min_score)
+            if confirmed is not None:
+                corrected = try_local(confirmed, allow_sampled=True)
+                if corrected.offsets is not None:
+                    return corrected
 
     result = _align_once(rgb, flat, luminance_plane, min_score, zones, sample, try_local, paper)
     if used_sampling and not (result.ok and result.score >= min(1.0, min_score + .01)
@@ -650,6 +734,56 @@ def _align_page(rgb, template, min_score, zones, paper):
     if result.matrix is not None and not result.incomplete and .75 <= result.score < .97:
         return try_local(result, allow_sampled=True)
     return result
+
+
+def _preview_ecc(flat, seed):
+    scene, template = flat.small_image, flat.small_template
+    if (seed is None or min(template.shape) < 256
+            or not _inside_camera(seed, template.shape[::-1], scene.shape[::-1])
+            or _seed_correlation(scene, template, seed) >= _STRONG_ECC):
+        return None, None
+    flat.preview_inputs = _ecc_input(scene), _ecc_input(template)
+    try:
+        return _coarse_ecc(*flat.preview_inputs, seed, _ECC_CRITERIA, 0)
+    except cv2.error:
+        return None, None
+
+
+def _verify_preview(flat, seed, estimate, luminance_plane, paper, zones, min_score):
+    w, h = flat.template.shape[::-1]
+    matrix = flat.to_camera(estimate)
+    if not _inside_camera(matrix, (w, h), flat.image.shape[::-1]):
+        return None
+    verify = partial(luminance_plane().verify, paper=paper)
+    score, visible = verify(matrix)
+    # Keep a guard band around both thresholds since the first fit has
+    # not had its two dense iterations. Both fits must be in the same band.
+    upper = min(.97, min_score + .01)
+    margin = .001
+    if not .75 + margin <= score < upper - margin:
+        return None
+    if not np.all(visible if zones is None else visible[zones != 0]):
+        return None
+    corners = np.float32([[(0, 0), (w, 0), (w, h), (0, h)]])
+    preview = Alignment(None, matrix, score, "")
+    confirmed = _confirm_sampled_fit(flat, seed, preview, corners, verify, zones)
+    if confirmed is not None and abs(confirmed.score - score) < margin:
+        return confirmed
+    return None
+
+
+def _confirm_sampled_fit(flat, seed, first, corners, verify, zones):
+    """Check an interior photo on the other sampling grid before a local warp."""
+    matrix = flat.confirm(seed)
+    if (matrix is None or not _inside_camera(matrix, flat.template.shape[::-1], flat.image.shape[::-1])
+            or _corner_shift(corners, first.matrix, matrix) >= .25):
+        return None
+    score, covered = verify(matrix)
+    if not (.75 <= score < .97 and abs(first.score - score) < .01):
+        return None
+    if not np.all(covered if zones is None else covered[zones != 0]):
+        return None
+    return Alignment(None, matrix, score, "")
 
 
 def _align_once(rgb, flat, luminance_plane, min_score, zones, sample_ecc, try_local, paper):
@@ -697,31 +831,23 @@ def _align_once(rgb, flat, luminance_plane, min_score, zones, sample_ecc, try_lo
         gray_plane = luminance_plane()
         flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
 
-        def verify(matrix):
-            gray = cv2.warpPerspective(
-                gray_plane.image, matrix, (w, h), flags=flags, borderValue=255
-            )
-            coverage = cv2.warpPerspective(
-                np.full(gray_plane.image.shape, 255, np.uint8) if paper is None else paper,
-                matrix,
-                (w, h),
-                flags=flags,
-                borderValue=0,
-            )
-            visible = coverage == 255
-            score = _contrast_agreement(gray_plane.print_contrast, _print_contrast(gray),
-                                        _printed_paper(visible, paper))
-            return score, visible
+        verify = partial(gray_plane.verify, paper=paper)
 
         if best.matrix is not None:
             score, visible = verify(best.matrix)
             best = Alignment(best.image, best.matrix, score, "")
-            # A marginal camera fit must reproduce the printing with a dense solve
-            # from the original seed before local paper curvature can explain it.
+            # Confirm a marginal fit from the original seed on a second grid,
+            # then converge densely. If either the geometry or the full-size
+            # print check disagrees, restart densely from the original seed.
             local = best
             interior_photo = not same_size and _inside_camera(best.matrix, (w, h), rgb.shape[1::-1])
             if (interior_photo and sample_ecc is not None
                     and .75 <= score < min(.97, min_score + .01)):
+                confirmed = _confirm_sampled_fit(flat, found, best, corners, verify, zones)
+                if confirmed is not None:
+                    corrected = try_local(confirmed, allow_sampled=True)
+                    if corrected.offsets is not None:
+                        return corrected
                 matrix = flat.refine(found, None)
                 matrix /= matrix[2, 2]
                 interior_photo = (_inside_camera(matrix, (w, h), rgb.shape[1::-1])

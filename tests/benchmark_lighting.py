@@ -27,13 +27,18 @@ def reference_lighting(gray):
 
 
 def make_runner(normalize):
-    """Keep both template planes warm exclusively for this implementation."""
-    original = alignment._template_plane
-    template_plane = lru_cache(**original.cache_parameters())(original.__wrapped__)
-    return partial(measure, normalize=normalize, template_plane=template_plane)
+    """Keep all lighting-dependent template data warm for this runner only."""
+    def private_cache(original):
+        return lru_cache(**original.cache_parameters())(original.__wrapped__)
+
+    return partial(
+        measure, normalize=normalize,
+        template_plane=private_cache(alignment._template_plane),
+        warp_reference=private_cache(alignment._warp_reference),
+    )
 
 
-def measure(path, layout, *, normalize, template_plane):
+def measure(path, layout, *, normalize, template_plane, warp_reference):
     lighting = 0.0
 
     def timed(gray):
@@ -45,6 +50,7 @@ def measure(path, layout, *, normalize, template_plane):
 
     with (
         patch.object(alignment, "_template_plane", template_plane),
+        patch.object(alignment, "_warp_reference", warp_reference),
         patch.object(alignment, "normalize_lighting", timed),
         patch.object(detect, "normalize_lighting", timed),
     ):

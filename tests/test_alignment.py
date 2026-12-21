@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -8,6 +8,7 @@ from PIL import Image
 import alignment
 from alignment import align_to_template
 from layout import load_layout
+from models import Alignment
 from tests.helpers import LAYOUT, photograph
 
 
@@ -89,14 +90,147 @@ class AlignmentTests(unittest.TestCase):
             result = alignment._sampled_ecc(
                 cv2.GaussianBlur(photo, (5, 5), 0).astype(np.float32),
                 cv2.GaussianBlur(template, (5, 5), 0).astype(np.float32), seed,
-                (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 50, 1e-5),
+                alignment._ECC_CRITERIA,
             )
         grids = [(c.args[0].shape, c.args[1].shape) for c in solve.call_args_list]
         self.assertEqual(grids[0], ((157, 218), (176, 241)))
+        for coarse, dense in zip(solve.call_args_list[0].args[:2], solve.call_args_list[1].args[:2]):
+            np.testing.assert_array_equal(coarse, cv2.GaussianBlur(dense, (5, 5), 0)[::2, ::2])
         self.assertIn((template.shape, photo.shape), grids)
         corners = np.float32([[(0, 0), (434, 0), (434, 312), (0, 312)]])
         error = cv2.perspectiveTransform(corners, result) - cv2.perspectiveTransform(corners, truth)
         self.assertLess(np.linalg.norm(error, axis=-1).max(), .5)
+
+    def test_confirmation_grid_preserves_origin_and_dense_stopping_criteria(self):
+        template = np.zeros((313, 435), np.float32)
+        photo = np.zeros((351, 481), np.float32)
+        seed = np.float64([[1.04, .08, 11], [-.035, .99, 24], [.0001, -.00005, 1]])
+        criteria = alignment._ECC_CRITERIA
+        with patch.object(cv2, "findTransformECC", side_effect=lambda *args: (1., args[2])) as solve:
+            result = alignment._sampled_ecc(photo, template, seed, criteria, phase=1)
+        coarse, dense = solve.call_args_list
+        self.assertEqual((coarse.args[0].shape, coarse.args[1].shape), ((156, 217), (175, 240)))
+        up = np.float64([[2, 0, 1], [0, 2, 1], [0, 0, 1]])
+        np.testing.assert_allclose(up @ coarse.args[2], seed @ up, atol=1e-6)
+        self.assertEqual(dense.args[4], criteria)
+        np.testing.assert_allclose(result, seed, atol=1e-6)
+
+    def test_marginal_fit_retries_original_seed_when_confirmation_fails(self):
+        rgb = np.full((355, 481, 3), 255, np.uint8)
+        seed = np.float64([[1, 0, 20], [0, 1, 15], [0, 0, 1]])
+        first = seed.copy()
+        first[0, 2] += 2
+        for failure in (None, "shift", "score", "local"):
+            flat = alignment._RegistrationPlane(rgb[..., 0], np.full((310, 430), 255, np.uint8))
+            check = first.copy()
+            check[0, 2] += .4 if failure == "shift" else .05
+            scores = [.84, .80 if failure == "score" else .84, .84]
+            accepted = Alignment(Image.fromarray(rgb), first, .98, "", offsets=np.zeros((2, 2, 2)))
+            local = [Alignment(None, check, .84, ""), accepted] if failure == "local" else [accepted]
+            correct = Mock(side_effect=local)
+            with (self.subTest(failure=failure),
+                  patch.object(flat, "seed", return_value=seed),
+                  patch.object(flat, "refine", side_effect=[first, check, first]) as refine,
+                  patch.object(alignment, "edge_agreement", return_value=.80),
+                  patch.object(alignment, "_contrast_agreement", side_effect=scores)):
+                result = alignment._align_once(rgb, flat, Mock(return_value=flat), .85, None,
+                                               alignment._sampled_ecc, correct, None)
+                self.assertIs(result, accepted)
+                self.assertEqual(refine.call_count, 3 if failure else 2)
+                if failure:
+                    self.assertIs(refine.call_args.args[0], seed)
+                    self.assertIsNone(refine.call_args.args[1])
+
+    def test_strong_coarse_fit_skips_preview_and_reuses_estimate(self):
+        rgb = np.full((355, 481, 3), 255, np.uint8)
+        template = Image.new("RGB", (430, 310), "white")
+        seed = np.float64([[1, 0, 20], [0, 1, 15], [0, 0, 1]])
+        paper = np.full(rgb.shape[:2], 255, np.uint8)
+
+        def solve(t, s, matrix, *args):
+            if t.shape == (155, 215):
+                matrix[0, 2] += 1
+            return .96, matrix
+
+        with (patch.object(alignment, "_feature_homography", return_value=seed),
+              patch.object(alignment, "_seed_correlation", return_value=.83),
+              patch.object(alignment, "edge_agreement", return_value=.98),
+              patch.object(alignment, "_ecc_input", wraps=alignment._ecc_input) as prepare,
+              patch.object(alignment, "_luminance", wraps=alignment._luminance) as luminance,
+              patch.object(cv2, "findTransformECC", side_effect=solve) as ecc):
+            result = alignment._align_page(rgb, template, .85, None, paper)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.matrix[0, 2], 22)
+        self.assertEqual(prepare.call_count, 2)  # One scene and one template.
+        self.assertEqual([c.args[4][1] for c in ecc.call_args_list], [50, 2])
+        luminance.assert_not_called()
+
+    def test_preview_only_skips_first_dense_pass_after_checked_local_warp(self):
+        rgb = np.full((355, 481, 3), 255, np.uint8)
+        template = Image.new("RGB", (430, 310), "white")
+        seed = np.float64([[1, 0, 20], [0, 1, 15], [0, 0, 1]])
+        paper = np.full(rgb.shape[:2], 255, np.uint8)
+        accepted = Alignment(template, seed, .98, "", offsets=np.zeros((2, 2, 2)))
+        for failure in (None, "coverage", "threshold", "score", "local"):
+            visible = np.ones(template.size[::-1], bool)
+            visible[5, 5] = failure != "coverage"
+            scores = [.8595 if failure == "threshold" else .84,
+                      .846 if failure == "score" else .84, .84, .84, .84]
+            local = [Alignment(None, seed, .84, ""), accepted] if failure == "local" else [accepted]
+            # Use a different dense fit on fallback so the failed local result
+            # cannot satisfy the next request from the per-photo warp cache.
+            def solve(t, s, matrix, motion, criteria, *args, failure=failure):
+                if t.shape == template.size[::-1] and failure == "local" and ecc.call_count > 3:
+                    matrix[0, 2] += .1
+                return .8, matrix
+
+            with (self.subTest(failure=failure),
+                  patch.object(alignment, "_feature_homography", return_value=seed),
+                  patch.object(alignment, "_seed_correlation", return_value=.7),
+                  patch.object(alignment, "edge_agreement", return_value=.8),
+                  patch.object(alignment._RegistrationPlane, "verify",
+                               side_effect=[(s, visible if i == 0 else np.ones_like(visible))
+                                            for i, s in enumerate(scores)]),
+                  patch.object(alignment, "_refine_paper_warp", side_effect=local),
+                  patch.object(cv2, "findTransformECC", side_effect=solve) as ecc):
+                result = alignment._align_page(rgb, template, .85, None, paper)
+                self.assertIs(result, accepted)
+                calls = [call.args for call in ecc.call_args_list]
+                self.assertEqual(sum(c[0].shape == (155, 215) for c in calls), 2)
+                self.assertEqual(sum(c[4][1] == 2 for c in calls), int(bool(failure)))
+
+    def test_confirmation_cache_is_scoped_to_plane_and_seed(self):
+        gray = np.zeros((320, 400), np.uint8)
+        plane = alignment._RegistrationPlane(gray, gray)
+        seed = np.eye(3)
+        with patch.object(alignment, "_refine_ecc", return_value=seed.copy()) as refine:
+            plane.confirm(seed)
+            plane.confirm(seed.copy())
+            self.assertEqual(refine.call_count, 1)
+            plane.confirm(seed + np.diag([.01, .01, 0]))
+            alignment._RegistrationPlane(gray, gray).confirm(seed)
+            self.assertEqual(refine.call_count, 3)
+
+    def test_failed_solve_cannot_confirm_or_populate_the_cache(self):
+        gray = np.zeros((320, 400), np.uint8)
+        plane = alignment._RegistrationPlane(gray, gray)
+        seed = np.eye(3)
+        with patch.object(alignment, "_refine_ecc", side_effect=[seed, seed.copy()]) as refine:
+            self.assertIsNone(plane.confirm(seed))
+            np.testing.assert_array_equal(plane.confirm(seed), seed)
+            self.assertEqual(refine.call_count, 2)
+
+    def test_warp_cache_tracks_edits_to_the_blank(self):
+        template = self.layout.template.resize((304, 189))
+        self.addCleanup(alignment._warp_reference.cache_clear)
+
+        def reference():
+            return alignment._warp_reference(template.size, template.tobytes())
+
+        first = reference()
+        self.assertIs(first, reference())
+        template.paste("red", (10, 10, 60, 60))
+        self.assertFalse(np.array_equal(first[0], reference()[0]))
 
     def test_curved_photo_maps_zone_boundaries_and_rejects_clipped_zone(self):
         template = self.layout.template.resize((608, 378))

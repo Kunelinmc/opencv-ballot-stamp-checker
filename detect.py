@@ -228,27 +228,32 @@ def private_seal_shape(crop):
     return MarkKind.UNKNOWN_SHAPE.value
 
 
+_PAPER_WINDOW = (49, 49)
+
+
+def _paper_gain(smooth, paper):
+    """Estimate local illumination from unprinted pixels at template resolution."""
+    count = cv2.boxFilter(paper, cv2.CV_32F, _PAPER_WINDOW, normalize=False)
+    np.maximum(count, 1, out=count)
+    white = cv2.boxFilter(cv2.copyTo(smooth, paper), -1, _PAPER_WINDOW, normalize=False)
+    white /= count[..., None]
+    # Only fill neighbourhoods with too little visible paper.
+    sparse = (count <= 5).astype(np.uint8)
+    if cv2.countNonZero(sparse):
+        cv2.copyTo(cv2.dilate(smooth, np.ones(_PAPER_WINDOW, np.uint8)), sparse, white)
+    return 255 / np.maximum(22, cv2.GaussianBlur(white, (0, 0), 4)), count
+
+
 def _camera_ink(rgb, ref, paper):
     """Compare local, white-balanced ink densities in an aligned photograph."""
     raw = rgb.astype(np.float32)
     smooth = cv2.GaussianBlur(raw, (0, 0), 1.2)
-    paper = paper.astype(np.float32)
-    window = (49, 49)
-    count = cv2.boxFilter(paper, -1, window, normalize=False)
+    paper = paper.astype(np.uint8)
+    gain, count = _paper_gain(smooth, paper)
 
     def paper_mean(samples):
-        weights = paper if samples.ndim == 2 else paper[:, :, None]
-        divisor = count if samples.ndim == 2 else count[:, :, None]
-        return cv2.boxFilter(
-            samples * weights, -1, window, normalize=False
-        ) / np.maximum(1, divisor)
+        return cv2.boxFilter(cv2.copyTo(samples, paper), -1, _PAPER_WINDOW, normalize=False) / count
 
-    white = np.where(
-        count[:, :, None] > 5,
-        paper_mean(smooth),
-        cv2.dilate(smooth, np.ones(window, np.uint8)),
-    )
-    gain = 255 / np.maximum(22, cv2.GaussianBlur(white, (0, 0), 4))
     flat = np.minimum(270, smooth * gain)
     reference = cv2.GaussianBlur(ref.astype(np.float32), (0, 0), 1.2)
 
@@ -270,7 +275,7 @@ def _camera_ink(rgb, ref, paper):
         residual[:, :, 0] - 0.5 * (residual[:, :, 1] + residual[:, :, 2])
     )
     luma_noise = np.abs(cv2.cvtColor(residual, cv2.COLOR_RGB2GRAY))
-    gain = gain.max(axis=2)
+    gain = _max_channel(gain)
     red_limit = np.maximum(
         np.maximum(36, 13 * gain), 5 * paper_mean(np.minimum(45, chroma_noise))
     )
