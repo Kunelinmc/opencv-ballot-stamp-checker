@@ -10,12 +10,56 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageTk
 
 from app import BallotPanel, main
-from models import load_photo
+from models import Retake, RetakeCode, load_photo
 from tests.helpers import BLANK_TEMPLATE, NAMES, new_test_root, wait_for_ballot, wait_for_tk
 
 
+def stamped_page(template, x):
+    page = template.copy()
+    draw = ImageDraw.Draw(page)
+    draw.ellipse((x - 33, 115, x + 33, 181), outline="#bd2637", width=4)
+    draw.line((x - 32, 147, x + 32, 147), fill="#bd2637", width=4)
+    draw.line((x, 147, x - 18, 120), fill="#bd2637", width=4)
+    return page
+
+
 class AppStartupTests(unittest.TestCase):
-    def test_polar_details_keep_confirmation_visible_at_125_percent(self):
+    def test_loading_replaces_the_entire_previous_review_until_latest_result(self):
+        root = new_test_root()
+        self.addCleanup(root.destroy)
+        root.attributes("-alpha", 0)
+        root.geometry("1170x678")
+        panel = BallotPanel(root)
+        panel.pack(fill="both", expand=True)
+        panel.load(BLANK_TEMPLATE)
+        wait_for_ballot(panel)
+        panel.show_annotations.set(True)
+        panel.render()
+        root.update()
+        review = (panel.canvas, panel.status_label, panel.mark_list, panel.listbox)
+        self.assertTrue(all(widget.winfo_viewable() for widget in review))
+
+        panel.load(BLANK_TEMPLATE)
+        panel.install_image("Webcam 拍攝", panel.layout.template)
+        try:
+            # Apply geometry changes without polling the worker for completion.
+            root.update_idletasks()
+            self.assertTrue(panel.loading_label.winfo_viewable())
+            self.assertTrue(panel.progress_bar.winfo_viewable())
+            self.assertTrue(panel.progress_label.winfo_viewable())
+            self.assertIn("Webcam 拍攝", panel.loading_label["text"])
+            self.assertFalse(any(widget.winfo_viewable() for widget in review))
+        finally:
+            wait_for_ballot(panel)
+        root.update()
+        self.assertFalse(panel.loading_label.winfo_viewable())
+        self.assertFalse(panel.progress_bar.winfo_viewable())
+        self.assertTrue(all(widget.winfo_viewable() for widget in review))
+        self.assertEqual(panel.document_name.get(), "Webcam 拍攝")
+        self.assertEqual(panel.state.get(), "疑似無效")
+        self.assertIn('空白票', panel.reason.get())
+
+    def test_automatic_reading_and_polar_details_at_125_percent(self):
         root = new_test_root()
         self.addCleanup(root.destroy)
         root.attributes("-alpha", 0)
@@ -23,31 +67,28 @@ class AppStartupTests(unittest.TestCase):
         root.geometry("1170x678")
         panel = BallotPanel(root)
         panel.pack(fill="both", expand=True)
-        page = panel.layout.template.copy()
-        draw = ImageDraw.Draw(page)
-        draw.ellipse((907, 115, 973, 181), outline="#bd2637", width=4)
-        draw.line((908, 147, 972, 147), fill="#bd2637", width=4)
-        draw.line((940, 147, 922, 120), fill="#bd2637", width=4)
-        panel.install_image("stamp.png", page)
+        panel.install_image("stamp.png", stamped_page(panel.layout.template, 855))
         wait_for_ballot(panel)
+        self.assertEqual(panel.state.get(), "位置初判有效")
+        self.assertEqual(panel.result.names, (NAMES[2],))
+        self.assertIn(NAMES[2], panel.metrics.get())
+        self.assertIn(NAMES[2], panel.mark_list.get(0))
+        self.assertIn("1 處印跡", panel.listbox.get(2))
+        self.assertEqual(panel.progress_label["text"], "步驟 5 / 5　判讀圈選位置與候選人歸屬")
         panel.mark_list.selection_set(0)
         panel.focus_mark(None)
         root.update()
         self.assertTrue(panel.polar_label.winfo_ismapped())
-        button = panel.confirm_button
-        self.assertTrue(button.winfo_ismapped())
-        self.assertEqual(button.winfo_height(), button.winfo_reqheight())
         view = panel.sidebar_view
-        height = view.winfo_height()
-        button_y = button.winfo_rooty()
         view.yview_moveto(1)
         root.update()
         self.assertEqual(view.yview()[1], 1)
-        self.assertEqual(button.winfo_rooty(), button_y)
-        button.invoke()
-        root.update()
-        self.assertTrue(panel.confirmed)
-        self.assertGreater(view.winfo_height(), height)
+
+        panel.install_image("edge.png", stamped_page(panel.layout.template, 940))
+        wait_for_ballot(panel)
+        self.assertEqual(panel.state.get(), "需複核")
+        self.assertEqual(panel.result.names, ())
+        self.assertEqual(panel.result.owners, (None,))
         self.assertEqual(view.yview()[0], 0)
 
     def test_main_window_opens_a_ballot_with_ctrl_o(self):
@@ -68,7 +109,7 @@ class AppStartupTests(unittest.TestCase):
             ballot.canvas.event_generate("<Control-o>")
             wait_for_ballot(ballot)
         self.assertEqual(ballot.document_name.get(), BLANK_TEMPLATE.name)
-        self.assertEqual(ballot.state.get(), "待核對欄位")
+        self.assertEqual(ballot.state.get(), "疑似無效")
 
 
 class BallotPanelTests(unittest.TestCase):
@@ -99,12 +140,15 @@ class BallotPanelTests(unittest.TestCase):
             wait_for_tk(panel, started.is_set)
             try:
                 self.assertNotIn(ui_thread, threads)
+                wait_for_tk(panel, lambda: panel.progress_bar["value"] == 3, timeout=2)
+                self.assertEqual(panel.progress_bar["maximum"], 5)
+                self.assertEqual(panel.progress_label["text"], "步驟 4 / 5　偵測印跡與比對章型")
                 panel.after_idle(release.set)
                 wait_for_tk(panel, release.is_set)
                 wait_for_ballot(panel)
             finally:
                 release.set()
-        self.assertEqual(panel.state.get(), "待核對欄位")
+        self.assertEqual(panel.state.get(), "疑似無效")
         self.assertTrue(responded.is_set())
         self.assertEqual(panel.document_name.get(), BLANK_TEMPLATE.name)
 
@@ -129,13 +173,32 @@ class BallotPanelTests(unittest.TestCase):
                 panel.load(Path("skipped.jpg"))
                 panel.load(BLANK_TEMPLATE)
                 self.assertIs(panel.source_image, previous)
-                self.assertEqual(panel.confirm_button["state"], "disabled")
+                self.assertEqual(panel.blank_button["state"], "disabled")
+                self.assertEqual(panel.progress_bar["value"], 0)
+                self.assertIn("等待", panel.progress_label["text"])
             finally:
                 release.set()
             wait_for_ballot(panel)
         error.assert_not_called()
         self.assertEqual(loaded, ["first.jpg", BLANK_TEMPLATE.name])
         self.assertEqual(panel.document_name.get(), BLANK_TEMPLATE.name)
+
+    def test_blank_comparison_reports_its_own_steps(self):
+        panel = self.window
+        panel.layout = None
+        panel.load(BLANK_TEMPLATE)
+        wait_for_ballot(panel)
+        self.assertNotIn("已比對底圖", panel.mark_summary.get())
+        with patch("app.filedialog.askopenfilename", return_value=str(BLANK_TEMPLATE)), \
+             patch("app.messagebox.showerror") as error:
+            panel.choose_blank()
+            self.assertEqual(panel.progress_bar["value"], 0)
+            wait_for_ballot(panel)
+        error.assert_not_called()
+        self.assertEqual(panel.progress_label["text"], "步驟 4 / 4　比對選票印跡")
+        self.assertIn("已比對底圖", panel.mark_summary.get())
+        self.assertEqual(panel.state.get(), "需複核")
+        self.assertEqual(panel.result.names, ())
 
     def test_failed_load_preserves_the_displayed_ballot_and_allows_retry(self):
         panel = self.window
@@ -149,6 +212,7 @@ class BallotPanelTests(unittest.TestCase):
             panel.load(Path(folder) / "missing.jpg")
             wait_for_ballot(panel)
         error.assert_called_once()
+        self.assertIn("ballot.png", error.call_args.args[1])
         self.assertIs(panel.source_image, previous)
         self.assertEqual(panel.document_name.get(), "ballot.png")
         self.assertEqual(panel.elapsed.get(), "本次辨識耗時：1.25 秒")
@@ -227,7 +291,6 @@ class BallotPanelTests(unittest.TestCase):
         panel.layout = replace(panel.layout, labels=labels)
         panel.load(BLANK_TEMPLATE)
         wait_for_ballot(panel)
-        panel.confirm_button.invoke()
         panel.scale, panel.ox, panel.oy = 1, 0, 0
         panel.show_annotations.set(True)
         panel.render()
@@ -239,22 +302,29 @@ class BallotPanelTests(unittest.TestCase):
 
     def test_candidate_fields_are_read_only(self):
         panel = self.window
-        self.assertFalse(panel.confirm_button.winfo_manager())
         panel.load(BLANK_TEMPLATE)
         wait_for_ballot(panel)
         for event in ("<ButtonPress-1>", "<B1-Motion>", "<ButtonRelease-1>"):
             self.assertFalse(panel.canvas.bind(event))
-        self.assertTrue(panel.confirm_button.winfo_manager())
-        panel.confirm_button.invoke()
-        self.assertFalse(panel.confirm_button.winfo_manager())
         self.assertEqual(tuple(field.name for field in panel.fields), NAMES)
+
+    def test_incomplete_ballot_skips_automatic_reading(self):
+        panel = self.window
+        issue = Retake(RetakeCode.INCOMPLETE, "範圍不全")
+        with patch("ballot_service.capture_issue", return_value=issue), patch("ballot_service.read_vote") as read:
+            panel.load(BLANK_TEMPLATE)
+            wait_for_ballot(panel)
+        read.assert_not_called()
+        self.assertEqual(panel.state.get(), "需複核")
+        self.assertEqual(panel.metrics.get(), "未判讀")
+        self.assertEqual(panel.result.names, ())
+        self.assertIsNone(panel.active_layout)
 
     def test_unmatched_layout_requires_review(self):
         self.window.layout = None
         self.window.load(BLANK_TEMPLATE)
         wait_for_ballot(self.window)
         self.assertEqual(self.window.state.get(), "需複核")
-        self.assertFalse(self.window.confirm_button.winfo_manager())
         self.assertEqual(self.window.result.names, ())
 
 

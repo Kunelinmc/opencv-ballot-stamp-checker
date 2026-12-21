@@ -10,7 +10,7 @@ import numpy as np
 
 import alignment
 import detect
-from ballot_service import prepare_ballot, review_ballot
+from ballot_service import prepare_ballot
 from layout import load_layout
 from tests.helpers import LAYOUT
 
@@ -55,13 +55,6 @@ def measure(path, layout, *, normalize, template_plane):
 
 
 def check_results(before, after):
-    def review(ballot):
-        return review_ballot(
-            ballot.marks, ballot.fields, active_layout=ballot.layout,
-            confirmed=ballot.layout is not None, using_blank=True,
-            matches_blank=ballot.matches_blank, retake=ballot.retake,
-        )
-
     np.testing.assert_equal(np.asarray(before.image), np.asarray(after.image))
     np.testing.assert_equal(before.matrix, after.matrix)
     np.testing.assert_equal(before.offsets, after.offsets)
@@ -72,7 +65,7 @@ def check_results(before, after):
         np.testing.assert_equal(old.pixels, new.pixels)
         np.testing.assert_equal(old.template_kind, new.template_kind)
         np.testing.assert_equal(old.polar, new.polar)
-    np.testing.assert_equal(review(before), review(after))
+    np.testing.assert_equal(before.summary, after.summary)
 
 
 def main():

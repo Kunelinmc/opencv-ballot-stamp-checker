@@ -30,7 +30,6 @@ class VoteStatus(str, Enum):
     NEEDS_FIELDS = "待設定欄位"
     UNREAD = "未判讀"
     RETAKE = "需重拍"
-    PENDING_CONFIRM = "待核對欄位"
 
 
 class RetakeCode(str, Enum):
@@ -137,6 +136,17 @@ class Retake:
     message: str
 
 
+@dataclass(frozen=True)
+class ReviewSummary:
+    reading: Reading
+    state: str
+    metrics: str
+    reason: str
+    mark_items: tuple[str, ...]
+    field_items: tuple[str, ...]
+    mark_summary: str
+
+
 @dataclass
 class PreparedBallot:
     source: Image.Image
@@ -148,6 +158,7 @@ class PreparedBallot:
     matches_blank: bool
     note: str
     retake: Retake | None
+    summary: ReviewSummary
     offsets: np.ndarray | None = None
     alignment: Alignment | None = None
 

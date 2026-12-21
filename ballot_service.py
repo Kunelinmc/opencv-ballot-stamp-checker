@@ -17,6 +17,7 @@ from models import (
     Reading,
     Retake,
     RetakeCode,
+    ReviewSummary,
     VoteStatus,
     is_identical_image,
     load_photo,
@@ -24,15 +25,10 @@ from models import (
 
 
 @dataclass(frozen=True)
-class ReviewSummary:
-    reading: Reading
-    state: str
-    metrics: str
-    reason: str
-    mark_items: tuple[str, ...]
-    field_items: tuple[str, ...]
-    mark_summary: str
-    can_confirm: bool
+class Progress:
+    step: int
+    total: int
+    label: str
 
 
 def detect_with_reference(image, blank):
@@ -46,43 +42,62 @@ def _paper_image(image):
     return Image.fromarray(cleaned) if mask is not None else image
 
 
-def prepare_ballot(source, layout: Layout | None) -> PreparedBallot:
+def prepare_ballot(source, layout: Layout | None, *, report=lambda _: None) -> PreparedBallot:
+    report(Progress(1, 5, "準備選票影像"))
     if not isinstance(source, Image.Image):
         source = load_photo(source)
     image, matrix, offsets, note, aligned = source, np.eye(3), None, "", None
+    retake = None
     blank = layout.template if layout is not None else None
     if blank is not None:
+        report(Progress(2, 5, "對齊空白票樣"))
         aligned = align_to_template(source, blank, zones=layout.labels)
+        report(Progress(3, 5, "檢查票面完整性與影像品質"))
         note = aligned.message
         retake = capture_issue(aligned, layout)
         if retake:
-            return PreparedBallot(
-                source, source, matrix, None, [], [], False, note, retake, alignment=aligned
-            )
-        image, matrix, offsets = aligned.image, aligned.matrix, aligned.offsets
-        fields = layout.fields()
-        marks, matches = detect_with_reference(image, blank)
+            layout, fields, marks, matches = None, [], [], False
+        else:
+            image, matrix, offsets = aligned.image, aligned.matrix, aligned.offsets
+            fields = layout.fields()
+            report(Progress(4, 5, "偵測印跡與比對章型"))
+            marks, matches = detect_with_reference(image, blank)
     else:
         layout = None
+        report(Progress(2, 5, "定位票面"))
         paper = _paper_image(source)
+        report(Progress(3, 5, "定位候選人欄位"))
         fields = [Field("", box) for box in suggest_columns(paper)]
+        report(Progress(4, 5, "偵測印跡與比對章型"))
         marks, matches = find_marks(paper), False
+
+    if not retake:
+        report(Progress(5, 5, "判讀圈選位置與候選人歸屬" if layout is not None else "整理印跡供複核"))
+    summary = review_ballot(
+        marks, fields, active_layout=layout, using_blank=layout is not None,
+        matches_blank=matches, retake=retake,
+    )
     return PreparedBallot(
-        source, image, matrix, layout, fields, marks, matches, note, None, offsets, alignment=aligned
+        source, image, matrix, layout, fields, marks, matches, note, retake,
+        summary=summary, offsets=offsets, alignment=aligned,
     )
 
 
-def compare_blank(path, image, fields):
+def compare_blank(path, image, fields, *, report=lambda _: None):
+    report(Progress(1, 4, "讀取空白票樣"))
     blank = load_photo(path)
+    report(Progress(2, 4, "核對票面與印刷框線"))
     matches = is_identical_image(image.convert("RGB"), blank)
     reference = _paper_image(blank)
     page = reference if matches else _paper_image(image)
     if not printed_lines_match(page, reference):
         raise ValueError("請使用尺寸相同且印刷框線已對齊的空白票樣。")
     # A disputed template match still disqualifies a reference as blank.
+    report(Progress(3, 4, "檢查空白票樣是否已有圈印"))
     stamps = (MarkKind.OFFICIAL, MarkKind.REVERSED, MarkKind.OVERLAPPING)
     if any((mark.template_kind or mark.kind) in stamps for mark in find_marks(reference)):
         raise ValueError("參考圖上已偵測到圈印，請改用尚未圈選的空白票樣。")
+    report(Progress(4, 4, "比對選票印跡"))
     marks = find_marks(page, reference)
     if fields is None:
         fields = [Field("", box) for box in suggest_columns(page)]
@@ -117,33 +132,32 @@ def review_ballot(
     fields: list[Field],
     *,
     active_layout: Layout | None,
-    confirmed: bool,
     using_blank: bool,
     matches_blank: bool,
     retake: Retake | None,
 ) -> ReviewSummary:
     """Compute vote reading and UI display fields without touching any widgets."""
-    # The layout proposes names; only confirmed names may own a detected mark.
+    # Only an aligned layout supplies candidate names and ownership zones.
     if retake:
         reading = Reading(VoteStatus.UNREAD.value, retake.message, (), (), ())
     else:
         reading = read_vote(
             marks,
-            fields if confirmed else [],
+            fields if active_layout is not None else [],
             matches_blank=matches_blank,
             compared_blank=using_blank,
-            zones=active_layout.labels if confirmed else None,
+            zones=active_layout.labels if active_layout is not None else None,
         )
 
     mark_items = []
     for i, (mark, hits) in enumerate(zip(marks, reading.assignments), 1):
         kind = "官方圈選章圖樣相符" if mark.kind == MarkKind.OFFICIAL else mark.kind
-        place = "、".join(hits) if confirmed else ""
+        place = "、".join(hits)
         mark_items.append(f"{i}　{kind}" + (f"　·　{place}" if place else ""))
 
     field_items = []
     for i, field in enumerate(fields, 1):
-        hits = sum(field.name in owners for owners in reading.assignments) if confirmed else 0
+        hits = sum(field.name in owners for owners in reading.assignments)
         count = f"　·　{hits} 處印跡" if hits else ""
         field_items.append(f"欄 {i}　{field.name or '未對應名單'}{count}")
 
@@ -151,7 +165,7 @@ def review_ballot(
         state = VoteStatus.REVIEW.value if retake.code == RetakeCode.INCOMPLETE else VoteStatus.RETAKE.value
         metrics = VoteStatus.UNREAD.value
         reason = retake.message
-    elif confirmed:
+    elif active_layout is not None:
         state = reading.status
         reason = reading.reason
         certain = "、".join(reading.names)
@@ -162,10 +176,6 @@ def review_ballot(
             metrics = "涉及欄位　" + "、".join(f.name for f in fields if f.name in possible)
         else:
             metrics = "候選人歸屬未定"
-    elif active_layout is not None:
-        state = VoteStatus.PENDING_CONFIRM.value
-        metrics = ""
-        reason = "請逐欄核對票面號次與版型名單。若不相符，請載入正確的分區遮罩後重新開啟影像。"
     else:
         state = VoteStatus.REVIEW.value
         metrics = ""
@@ -189,5 +199,4 @@ def review_ballot(
         mark_items=tuple(mark_items),
         field_items=tuple(field_items),
         mark_summary=mark_summary,
-        can_confirm=active_layout is not None and not confirmed,
     )

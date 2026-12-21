@@ -65,7 +65,7 @@ def load_layout(path):
 
 
 def suggest_columns(image, *, expected_count=None):
-    """Find side-by-side rectangular ballot cells; users confirm the names and bounds."""
+    """Find side-by-side ballot cells without assigning candidate names."""
     height, width = image.height, image.width
     scale = min(1, 1500 / max(height, width))
     rgb = np.asarray(image.convert("RGB"))

@@ -40,8 +40,7 @@ class BallotTests(unittest.TestCase):
                 self.assertIsNone(ballot.retake)
                 self.assertCountEqual([m.kind for m in ballot.marks],
                                       [MarkKind.OFFICIAL, MarkKind.IMAGE_EDGE])
-                reading = read_vote(ballot.marks, ballot.fields, zones=labels, compared_blank=True)
-                self.assertEqual(reading.status, VoteStatus.REVIEW)
+                self.assertEqual(ballot.summary.reading.status, VoteStatus.REVIEW)
 
     def test_manual_blank_comparison_on_a_desk(self):
         photo = np.full((280, 400, 3), 65, np.uint8)

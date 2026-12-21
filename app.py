@@ -9,15 +9,15 @@ import webbrowser
 
 from ballot_canvas import BallotCanvas
 from ballot_service import (
+    Progress,
     can_compare_blank,
     compare_blank,
-    detect_with_reference,
     polar_details,
     prepare_ballot,
     review_ballot,
 )
 from layout import load_layout
-from models import PreparedBallot, VoteStatus
+from models import PreparedBallot, ReviewSummary, VoteStatus
 from webcam import WebcamDialog
 
 
@@ -38,7 +38,7 @@ def run_image_job(work, results):
     # Only the Tk thread owns widgets and completion callbacks.
     started = perf_counter()
     try:
-        result = work()
+        result = work(report=results.put)
     except Exception as error:
         result = error.with_traceback(None)
     results.put((result, perf_counter() - started))
@@ -47,8 +47,9 @@ def run_image_job(work, results):
 class _JobRunner:
     """Runs one background job at a time on a daemon thread, keeping only the newest queued job."""
 
-    def __init__(self, widget: tk.Widget, *, on_done):
+    def __init__(self, widget: tk.Widget, *, on_progress, on_done):
         self._widget = widget
+        self._on_progress = on_progress
         self._on_done = on_done
         self._results = SimpleQueue()
         self._timer = None
@@ -72,7 +73,13 @@ class _JobRunner:
 
     def _poll(self, apply, error_title):
         try:
-            result, elapsed_seconds = self._results.get_nowait()
+            while True:
+                event = self._results.get_nowait()
+                if not isinstance(event, Progress):
+                    result, elapsed_seconds = event
+                    break
+                if self._next_job is None:
+                    self._on_progress(event)
         except Empty:
             self._timer = self._widget.after(25, self._poll, apply, error_title)
             return
@@ -97,10 +104,7 @@ class BallotPanel(tk.Frame):
         self.font_family = tkfont.nametofont("TkDefaultFont", root=self).actual("family")
         self.fields = []
         self.marks = []
-        self.confirmed = False
         self.active_layout = None
-        self.using_blank = False
-        self.matches_blank = False
         try:
             self.layout = load_layout(ASSETS / "ballot-layout.json")
         except (ValueError, OSError, KeyError) as error:
@@ -110,7 +114,7 @@ class BallotPanel(tk.Frame):
         self.source_image = self.image = None
         self.retake = None
         self.webcam = None
-        self._jobs = _JobRunner(self, on_done=self._finish_job)
+        self._jobs = _JobRunner(self, on_progress=self._show_progress, on_done=self._finish_job)
         self.show_annotations = tk.BooleanVar(self, value=False)
         self.result = None
         self.state = tk.StringVar()
@@ -126,12 +130,24 @@ class BallotPanel(tk.Frame):
         self.blank_button.configure(state="disabled")
         self.blank_button.pack(side="right", padx=4)
         self.button(header, "載入分區遮罩…", self.choose_layout).pack(side="right", padx=4)
-        tk.Label(header, textvariable=self.document_name, anchor="w", font=(self.font_family, 16, "bold"),
-                 fg=TEXT, bg=PAPER).pack(side="left", fill="x", expand=True)
+        self.document_label = tk.Label(header, textvariable=self.document_name, anchor="w",
+                                       font=(self.font_family, 16, "bold"), fg=TEXT, bg=PAPER)
+        self.document_label.pack(side="left", fill="x", expand=True)
         tk.Frame(self, bg="#cad6d3", height=1).pack(fill="x")
 
+        self.loading_view = tk.Frame(self, bg=PAPER)
+        self.loading_label = tk.Label(self.loading_view, bg=PAPER, fg=TEAL, wraplength=620,
+                                      font=(self.font_family, 16, "bold"))
+        self.loading_label.pack()
+        self.progress_bar = ttk.Progressbar(self.loading_view, length=360, mode="determinate")
+        self.progress_bar.pack(pady=(16, 8))
+        self.progress_label = tk.Label(self.loading_view, bg=PAPER, fg=MUTED, font=(self.font_family, 11))
+        self.progress_label.pack()
+        self.review = tk.Frame(self, bg=PAPER)
+        self.review.pack(fill="both", expand=True)
+
         # Pack the bottom bar first so it stays visible in a smaller window.
-        footer = tk.Frame(self, bg="#f2f6f5", padx=14, pady=6)
+        footer = tk.Frame(self.review, bg="#f2f6f5", padx=14, pady=6)
         footer.pack(side="bottom", fill="x")
         tk.Checkbutton(footer, text="顯示辨識框", variable=self.show_annotations, command=self.render,
                        bg="#f2f6f5", fg=TEXT).pack(side="left", padx=(0, 10))
@@ -140,7 +156,7 @@ class BallotPanel(tk.Frame):
         tk.Label(footer, text="滾輪縮放  ·  右鍵拖曳平移", bg="#f2f6f5", fg=MUTED,
                  font=(self.font_family, 10)).pack(side="right")
 
-        content = tk.Frame(self, bg=PAPER)
+        content = tk.Frame(self.review, bg=PAPER)
         content.pack(fill="both", expand=True)
         sidebar = tk.Frame(content, bg=PAPER, padx=8, pady=13, width=345)
         sidebar.pack(side="right", fill="y")
@@ -213,8 +229,6 @@ class BallotPanel(tk.Frame):
         self.install_image(path)
 
     def build_sidebar(self, sidebar):
-        # Reserve the action before allocating space to variable-height details.
-        self.confirm_button = self.button(sidebar, "名單相符，確認判讀", self.confirm, primary=True)
         body = tk.Frame(sidebar, bg=PAPER)
         body.pack(fill="both", expand=True)
         view = self.sidebar_view = tk.Canvas(body, bg=PAPER, highlightthickness=0)
@@ -254,7 +268,6 @@ class BallotPanel(tk.Frame):
         tk.Label(heading, textvariable=self.elapsed, bg=PAPER, fg=MUTED,
                  font=(self.font_family, 9)).pack(side="right")
         self.label(heading, "圈選位置初判", 10, MUTED)
-        self.loading_label = tk.Label(parent, bg=PAPER, fg=TEAL, anchor="w", wraplength=305)
         self.status_label = self.label(parent, self.state, 21, TEXT, bold=True)
         self.label(parent, self.metrics, 13, TEXT, bold=True, wrap=305)
         self.label(parent, self.reason, 10, TEXT, wrap=305, pady=3)
@@ -297,22 +310,37 @@ class BallotPanel(tk.Frame):
                          partial(self._show_ballot, path))
 
     def _submit_job(self, message, error_title, work, apply):
+        # Keep the last completed review intact in case the new request fails.
+        self.document_label.pack_forget()
+        self.review.pack_forget()
+        self.webcam_button.configure(text="Webcam 拍攝…")
         self.loading_label.configure(text=message)
-        self.loading_label.pack(fill="x", before=self.status_label)
-        self.confirm_button.configure(state="disabled")
+        self.progress_bar.configure(value=0)
+        self.progress_label.configure(text="等待上一筆處理完成…" if self._jobs.busy else "準備中…")
+        self.loading_view.pack(expand=True)
         self.blank_button.configure(state="disabled")
         self._jobs.submit(work, apply, error_title)
 
+    def _show_progress(self, progress: Progress):
+        # The current step is still running. Count only completed steps.
+        self.progress_bar.configure(maximum=progress.total, value=progress.step - 1)
+        self.progress_label.configure(text=f"步驟 {progress.step} / {progress.total}　{progress.label}")
+
     def _finish_job(self, result, elapsed_seconds, apply, error_title):
-        self.loading_label.pack_forget()
-        self.confirm_button.configure(state="normal")
         if not isinstance(result, Exception):
             apply(result)
             self.elapsed.set(f"本次辨識耗時：{elapsed_seconds:.2f} 秒")
+        self.loading_view.pack_forget()
+        self.document_label.pack(side="left", fill="x", expand=True)
+        self.review.pack(fill="both", expand=True)
+        self.webcam_button.configure(text="Webcam 重拍…" if self.retake else "Webcam 拍攝…")
         manual_blank = can_compare_blank(self.image, self.active_layout, self.retake)
         self.blank_button.configure(state="normal" if manual_blank else "disabled")
         if isinstance(result, Exception):
-            messagebox.showerror(error_title, str(result), parent=self.root)
+            message = str(result)
+            if self.source_image is not None:
+                message += f"\n\n已恢復先前的判讀畫面（{self.document_name.get()}）。"
+            messagebox.showerror(error_title, message, parent=self.root)
 
     def destroy(self):
         self._jobs.cancel()
@@ -326,17 +354,13 @@ class BallotPanel(tk.Frame):
     def _show_ballot(self, path, ballot: PreparedBallot):
         self.source_image, self.image = ballot.source, ballot.image
         self.active_layout = ballot.layout
-        self.using_blank = ballot.layout is not None
-        self.confirmed = False
         self.retake = ballot.retake
         self.fields, self.marks = ballot.fields, ballot.marks
-        self.matches_blank = ballot.matches_blank
         self.align_note.set(ballot.note)
         self.align_label.configure(fg="#a33629" if self.retake else MUTED)
-        self.webcam_button.configure(text="Webcam 重拍…" if self.retake else "Webcam 拍攝…")
         self.document_name.set(Path(path).name)
         self.canvas.set_document(ballot.source, ballot.matrix, ballot.offsets)
-        self.assess()
+        self._show_review(ballot.summary)
 
     def choose_layout(self):
         path = filedialog.askopenfilename(parent=self.root, title="選擇分區設定檔",
@@ -369,27 +393,15 @@ class BallotPanel(tk.Frame):
                          self._show_blank_comparison)
 
     def _show_blank_comparison(self, comparison):
-        self.marks, self.matches_blank, self.fields = comparison
-        self.using_blank = True
+        self.marks, matches_blank, self.fields = comparison
         self.retake = None
-        self.webcam_button.configure(text="Webcam 拍攝…")
-        self.assess()
-
-    def confirm(self):
-        if not self._jobs.busy and self.active_layout is not None:
-            self.confirmed = True
-            self.assess()
-
-    def assess(self):
         summary = review_ballot(
-            self.marks,
-            self.fields,
-            active_layout=self.active_layout,
-            confirmed=self.confirmed,
-            using_blank=self.using_blank,
-            matches_blank=self.matches_blank,
-            retake=self.retake,
+            self.marks, self.fields, active_layout=None, using_blank=True,
+            matches_blank=matches_blank, retake=None,
         )
+        self._show_review(summary)
+
+    def _show_review(self, summary: ReviewSummary):
         self.result = summary.reading
         self.sidebar_view.yview_moveto(0)
         self.polar_label.pack_forget()
@@ -403,17 +415,12 @@ class BallotPanel(tk.Frame):
         self.metrics.set(summary.metrics)
         self.reason.set(summary.reason)
         self.mark_summary.set(summary.mark_summary)
-        if summary.can_confirm:
-            self.confirm_button.pack(side="bottom", before=self.sidebar_view.master, fill="x", padx=9, pady=5)
-        else:
-            self.confirm_button.pack_forget()
         self.status_label.configure(fg=COLORS.get(self.state.get(), MUTED))
         self.canvas.set_annotations(
             fields=self.fields,
             marks=self.marks,
             owners=self.result.owners,
             active_layout=self.active_layout,
-            confirmed=self.confirmed,
             selected=self.mark_list.curselection(),
         )
         self.canvas.render()

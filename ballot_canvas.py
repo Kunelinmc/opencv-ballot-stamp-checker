@@ -30,7 +30,6 @@ class BallotCanvas(tk.Canvas):
         self._marks = []
         self._owners = ()
         self._active_layout = None
-        self._confirmed = False
         self._selected: tuple[int, ...] = ()
 
         self.bind("<Configure>", lambda _: self.fit())
@@ -51,12 +50,11 @@ class BallotCanvas(tk.Canvas):
         self.pan = None
         self.fit(redraw=False)
 
-    def set_annotations(self, *, fields, marks, owners, active_layout, confirmed, selected=()):
+    def set_annotations(self, *, fields, marks, owners, active_layout, selected=()):
         self._fields = fields
         self._marks = marks
         self._owners = owners
         self._active_layout = active_layout
-        self._confirmed = confirmed
         self._selected = tuple(selected)
 
     def set_selection(self, selected):
@@ -165,7 +163,7 @@ class BallotCanvas(tk.Canvas):
             indices.append(selection[0])
         for idx in indices:
             m, owner = self._marks[idx], self._owners[idx]
-            color = TEAL if m.kind == MarkKind.OFFICIAL and (not self._confirmed or owner) else "#b36600"
+            color = TEAL if m.kind == MarkKind.OFFICIAL and (self._active_layout is None or owner) else "#b36600"
             if m.kind in PRIVATE_SEALS:
                 color = "#a43137"
             x, y = self.draw_rect(m.box, color)

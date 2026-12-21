@@ -33,7 +33,7 @@ def wait_for_tk(widget, condition, timeout=20):
 
 
 def wait_for_ballot(panel):
-    wait_for_tk(panel, lambda: not panel.loading_label.winfo_manager())
+    wait_for_tk(panel, lambda: not panel._jobs.busy)
 
 
 def seal_mask(round_frame=False):
