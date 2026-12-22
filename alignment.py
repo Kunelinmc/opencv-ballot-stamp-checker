@@ -1120,6 +1120,12 @@ def capture_issue(alignment: Alignment, layout: Layout) -> Retake | None:
     def window_sum(values):
         return cv2.boxFilter(values.astype(np.float32), -1, (side, side), normalize=False)
 
+    def rule_ink(image, white_level):
+        # Average across the stroke and its blurred edges. Resampling spreads
+        # ink across pixels, while flare reduces the total darkness in the band.
+        band = cv2.blur(image, (11, 11))
+        return window_sum(cv2.subtract(float(white_level), band) * printed)
+
     paper_count = window_sum(paper)
     ink_count = window_sum(printed)
     # A small contrast loss is meaningful only on a clipped plateau. Smooth
@@ -1147,7 +1153,21 @@ def capture_issue(alignment: Alignment, layout: Layout) -> Retake | None:
     nearby_level = window_sum(nearby * printed) / np.maximum(1, ink_count)
     nearby_contrast = 1 - nearby_level / np.maximum(1, paper_level)
     erased = bright & (nearby_contrast < np.maximum(.18, .30 * typical))
-    affected = supported & ((saturated & (loss >= .10)) | erased)
+    # A window grazing a rule may miss its darkest row. Confirm the loss
+    # over the wider neighbourhood and require adjacent windows to agree.
+    faded = supported & saturated & (loss >= .10)
+    if faded.any():
+        nearby_loss = np.median(nearby_contrast[supported]) - nearby_contrast
+        faded &= nearby_loss >= .05
+    if faded.any():
+        # Account for different rule widths on the blank and the overall
+        # contrast of this photo before treating a local drop as glare.
+        expected = rule_ink(reference_gray, 255)
+        retained = rule_ink(gray, white) / np.maximum(1, expected)
+        faded &= retained < .95 * np.median(retained[supported])
+        kernel = np.ones((3, 3), np.uint8)
+        faded = cv2.morphologyEx(faded.astype(np.uint8), cv2.MORPH_OPEN, kernel) != 0
+    affected = faded | (supported & erased)
     if not affected.any():
         return _glare_between_rules(brightness, white, paper, layout.labels, side)
     # A window can straddle columns. Report the column with the widest affected area.

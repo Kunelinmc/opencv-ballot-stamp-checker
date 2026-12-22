@@ -74,7 +74,7 @@ class AlignmentTests(unittest.TestCase):
         h, w = page.shape[:2]
         y, x = np.indices((h, w), np.float32)
         # Slight changes in the ripples move thin rules across sampling boundaries.
-        for frequency, margin in ((12.56, 0), (12.56, 200)):
+        for frequency, margin in ((12.56, 0), (12.56, 200), (4 * np.pi, 0)):
             with self.subTest(frequency=frequency, margin=margin):
                 warped = cv2.remap(page, x + 5 * np.sin(y * frequency / h), y + 5 * np.sin(x * frequency / w),
                                    cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
@@ -84,6 +84,43 @@ class AlignmentTests(unittest.TestCase):
                 self.assertIsNone(ballot.retake, ballot.note)
                 self.assertEqual(ballot.summary.state, VoteStatus.VALID)
                 self.assertEqual(ballot.summary.reading.names, (self.layout.names[0],))
+
+    def test_resampled_print_does_not_look_like_glare(self):
+        for marked in (False, True):
+            with self.subTest(marked=marked):
+                page = np.array(self.layout.template)
+                if marked:
+                    stamp(page, 540, 150)
+                photo = cv2.resize(page, None, fx=.4, fy=.4, interpolation=cv2.INTER_AREA)
+                ballot = prepare_ballot(Image.fromarray(photo), self.layout)
+                self.assertIsNone(ballot.retake, ballot.note)
+                self.assertEqual(ballot.summary.reading.names, (self.layout.names[0],) if marked else ())
+                if marked:
+                    self.assertEqual(ballot.summary.state, VoteStatus.VALID)
+
+    def test_local_contrast_loss_on_white_stock_still_requires_retake(self):
+        for loss, scale in ((.15, 1.), (.3, .4), (.8, 1.)):
+            with self.subTest(loss=loss, scale=scale):
+                page = np.array(self.layout.template)
+                stamp(page, 540, 150)
+                area = page[90:228, 620:779]
+                area[:] = area * (1 - loss) + 255 * loss
+                photo = cv2.resize(page, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                ballot = prepare_ballot(Image.fromarray(photo), self.layout)
+                self.assertIsNotNone(ballot.retake)
+                self.assertEqual(ballot.retake.code, RetakeCode.GLARE)
+                self.assertIn("第 2 欄", ballot.retake.message)
+                self.assertFalse(ballot.summary.reading.names)
+
+    def test_highlight_between_intact_rules_can_hide_a_stamp(self):
+        page = np.array(self.layout.template) * .82
+        y, x = np.indices(page.shape[:2])
+        flare = np.clip((48 - np.hypot(x - 857, y - 152)) / 8, 0, 1)
+        photo = Image.fromarray(np.minimum(255, page + 255 * flare[..., None]).astype(np.uint8))
+        issue = alignment.capture_issue(Alignment(photo, np.eye(3), 1., ""), self.layout)
+        self.assertIsNotNone(issue)
+        self.assertEqual(issue.code, RetakeCode.GLARE)
+        self.assertIn("第 3 欄", issue.message)
 
     def test_weak_probes_cannot_override_recoverable_or_uncertain_geometry(self):
         gray = np.zeros((520, 650), np.uint8)
