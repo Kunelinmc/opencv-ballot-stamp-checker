@@ -1,6 +1,7 @@
-"""Compare the original solver and frame-first alignment on the same photos."""
+"""Compare the original solver with frame-first alignment and early layout rejection."""
 import argparse
 import csv
+from contextlib import nullcontext
 from pathlib import Path
 from statistics import median
 from time import perf_counter
@@ -32,7 +33,9 @@ def measure(path, layout, use_rules):
         elapsed = (perf_counter() - start) * 1000
         return result
 
-    with (patch.object(alignment, "_align_by_rules", attempt),
+    # The baseline must reach the original solver even if the new shortcut rejects the photo.
+    baseline = nullcontext() if use_rules else patch.object(alignment, "_layout_mismatch", lambda *args: None)
+    with (baseline, patch.object(alignment, "_align_by_rules", attempt),
           patch.object(ballot_service, "align_to_template", timed)):
         start = perf_counter()
         ballot = ballot_service.prepare_ballot(path, layout)

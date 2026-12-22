@@ -9,7 +9,8 @@ import alignment
 from alignment import align_to_template
 from ballot_service import prepare_ballot
 from layout import load_layout
-from models import Alignment, Layout, VoteStatus
+from models import Alignment, Layout, RetakeCode, VoteStatus
+from tests import benchmark_alignment
 from tests.helpers import LAYOUT, photograph
 
 
@@ -32,6 +33,91 @@ class AlignmentTests(unittest.TestCase):
         rules.assert_not_called()
         self.assertTrue(result.ok)
         self.assertTrue(np.array_equal(np.asarray(result.image), np.asarray(page)))
+
+    def test_cross_layout_photos_stop_before_dense_ecc_without_attribution(self):
+        other = load_layout(LAYOUT.with_name("ballot-layout-v2.json"))
+        for correct, wrong, x in ((self.layout, other, 540), (other, self.layout, 848)):
+            page = np.array(correct.template)
+            stamp(page, x, 150)
+            photo, _ = photograph(Image.fromarray(page), [(112, 72), (1424, 67), (1440, 986), (128, 1064)],
+                                  (1600, 1120))
+            with self.subTest(layout=correct.size):
+                good = prepare_ballot(photo, correct)
+                self.assertEqual(good.summary.state, VoteStatus.VALID)
+                self.assertEqual(good.summary.reading.names, (correct.names[0],))
+                with patch.object(alignment, "_align_once", side_effect=AssertionError("dense retry")):
+                    rejected = prepare_ballot(photo, wrong)
+                self.assertEqual(rejected.retake.code, RetakeCode.ALIGN_FAILED)
+                self.assertIsNone(rejected.alignment.image)
+                self.assertIsNone(rejected.alignment.matrix)
+                self.assertFalse(rejected.marks)
+                self.assertEqual(rejected.summary.reading.status, VoteStatus.UNREAD)
+                self.assertFalse(rejected.summary.reading.names)
+
+    def test_benchmark_original_is_independent_of_early_layout_rejection(self):
+        page = np.array(self.layout.template)
+        stamp(page, 540, 150)
+        photo = ImageOps.expand(Image.fromarray(page), 50, "white")
+        # Simulate a false rejection after frame matching falls back to features.
+        rejection = Alignment(None, None, .5, "layout mismatch")
+        with (patch.object(alignment, "_align_by_rules", return_value=None),
+              patch.object(alignment, "_layout_mismatch", return_value=rejection)):
+            original, *_ = benchmark_alignment.measure(photo, self.layout, use_rules=False)
+            current, *_ = benchmark_alignment.measure(photo, self.layout, use_rules=True)
+        self.assertEqual(original.summary.state, VoteStatus.VALID)
+        self.assertEqual(current.retake.code, RetakeCode.ALIGN_FAILED)
+        self.assertNotEqual(benchmark_alignment.decisions(original), benchmark_alignment.decisions(current))
+
+    def test_small_warped_ballot_recovers_with_and_without_background(self):
+        page = np.array(self.layout.template)
+        stamp(page, 540, 150)
+        h, w = page.shape[:2]
+        y, x = np.indices((h, w), np.float32)
+        # Slight changes in the ripples move thin rules across sampling boundaries.
+        for frequency, margin in ((12.56, 0), (12.56, 200)):
+            with self.subTest(frequency=frequency, margin=margin):
+                warped = cv2.remap(page, x + 5 * np.sin(y * frequency / h), y + 5 * np.sin(x * frequency / w),
+                                   cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                small = cv2.resize(warped, None, fx=.4, fy=.4, interpolation=cv2.INTER_AREA)
+                photo = ImageOps.expand(Image.fromarray(small), margin, "white")
+                ballot = prepare_ballot(photo, self.layout)
+                self.assertIsNone(ballot.retake, ballot.note)
+                self.assertEqual(ballot.summary.state, VoteStatus.VALID)
+                self.assertEqual(ballot.summary.reading.names, (self.layout.names[0],))
+
+    def test_weak_probes_cannot_override_recoverable_or_uncertain_geometry(self):
+        gray = np.zeros((520, 650), np.uint8)
+        visible = np.ones_like(gray, bool)
+        for case in ("only one", "disagree", "clipped", "good frame", "local warp", "failed probes",
+                     "small image", "small projection", "near warp"):
+            scene = gray[:500] if case == "small image" else gray
+            if case == "small projection":
+                scene = np.zeros((1040, 3200), np.uint8)
+            flat = alignment._RegistrationPlane(scene, gray)
+            lum = alignment._RegistrationPlane(scene, gray)
+            seed = np.eye(3)
+            if case == "small projection":
+                # 988 camera pixels, but only 494 on the scaled image.
+                seed[1, 1] = .95
+            other = seed.copy()
+            if case == "disagree":
+                other[0, 2] = 100
+            flat.seed = Mock(return_value=seed)
+            lum.seed = Mock(side_effect=[
+                None if case == "only one" else other,
+                seed if case == "good frame" else None,
+            ])
+            coverage = np.zeros_like(visible) if case == "clipped" else visible
+            score = {"local warp": .75, "near warp": .73}.get(case, .5)
+            lum.verify = Mock(side_effect=[(.5, visible), (score, coverage), (.95, visible)])
+            def probe(scene, template, matrix, criteria, phase):
+                return matrix, .4
+
+            outcome = cv2.error("failed") if case == "failed probes" else probe
+            with (self.subTest(case=case),
+                  patch.object(alignment, "_seed_correlation", return_value=.2),
+                  patch.object(alignment, "_coarse_ecc", side_effect=outcome)):
+                self.assertIsNone(alignment._layout_mismatch(flat, Mock(return_value=lum), None))
 
     def test_printed_frames_align_rotated_photos_without_orb_or_ecc(self):
         template = self.layout.template
@@ -404,7 +490,7 @@ class AlignmentTests(unittest.TestCase):
         seed = np.eye(3)
         for failure in ("drift", "error"):
             starts = []
-            def solve(template, scene, warp, *args):
+            def solve(template, scene, warp, *args, starts=starts, failure=failure):
                 starts.append(warp.copy())
                 if len(starts) == 1 and failure == "error":
                     raise cv2.error("sampled solve failed")
@@ -426,7 +512,7 @@ class AlignmentTests(unittest.TestCase):
             with self.subTest(sampled=sampled is not None), patch.object(
                 cv2, "findTransformECC", return_value=(1.0, dense)
             ) as solve:
-                first = plane.refine(seed, lambda *args: sampled)
+                first = plane.refine(seed, Mock(return_value=sampled))
                 np.testing.assert_array_equal(first, dense if sampled is None else sampled)
                 self.assertEqual(solve.call_count, int(sampled is None))
                 np.testing.assert_array_equal(plane.refine(seed.copy(), None), dense)

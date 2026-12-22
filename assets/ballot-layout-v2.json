@@ -1,0 +1,18 @@
+{
+  "template": "ballot-blank-v2.png",
+  "mask": "ballot-zones-v2.png",
+  "zones": [
+    {
+      "color": "#FF0000",
+      "name": "1 林甲辰"
+    },
+    {
+      "color": "#0000FF",
+      "name": "2 陳乙安"
+    },
+    {
+      "color": "#00FF00",
+      "name": "3 吳丙禾"
+    }
+  ]
+}

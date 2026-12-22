@@ -1,13 +1,13 @@
 """Image preprocessing and registration of a ballot onto its blank template."""
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property, lru_cache, partial
+from itertools import combinations
 
 import cv2
 import numpy as np
 from PIL import Image
 
 from models import Alignment, Layout, Retake, RetakeCode
-
 
 ALIGN_MIN_SCORE = 0.85
 _MESH_STEP = 16  # template pixels between displacement samples
@@ -750,20 +750,21 @@ def _align_page(rgb, template, min_score, zones, paper):
     use_identity = image_size == template.size and (
         not _ambiguous_scan_orientation(template.size, pixels) or rgb.tobytes() == pixels
     )
+    identity_score = 0.
     if use_identity:
         # Most scans from a fixed scanner are already registered: keep the
         # original pixels (no resampling blur) when the printing lines up.
         flat_image = flatten_paper(rgb)
-        score = edge_agreement(flat_template, flat_image, tolerance=1)
+        identity_score = edge_agreement(flat_template, flat_image, tolerance=1)
         if (
-            score >= max(0.99, min_score)
+            identity_score >= max(0.99, min_score)
             and edge_agreement(flat_image, flat_template) >= min_score
         ):
             return Alignment(
                 Image.fromarray(rgb),
                 np.eye(3),
-                score,
-                f"影像已與空白票樣對齊，印刷框線吻合 {score:.0%}。",
+                identity_score,
+                f"影像已與空白票樣對齊，印刷框線吻合 {identity_score:.0%}。",
             )
     try:
         result = _align_by_rules(rgb, template, pixels, min_score, zones, paper)
@@ -780,6 +781,13 @@ def _align_page(rgb, template, min_score, zones, paper):
     @lru_cache(maxsize=1)
     def luminance_plane():
         return _RegistrationPlane(_luminance(rgb), _template_plane(template.size, pixels, luminance=True))
+
+    # Only a rejection shortcut. Keep every original seed and stopping criterion
+    # for the normal solver, including scans with a plausible identity fit.
+    if min_score >= ALIGN_MIN_SCORE and identity_score < .75:
+        mismatch = _layout_mismatch(flat, luminance_plane, paper)
+        if mismatch is not None:
+            return mismatch
 
     used_sampling = False
     preview_seed = estimate = None
@@ -837,6 +845,61 @@ def _align_page(rgb, template, min_score, zones, paper):
     if result.matrix is not None and not result.incomplete and .75 <= result.score < .97:
         return try_local(result, allow_sampled=True)
     return result
+
+
+def _layout_mismatch(flat, luminance_plane, paper):
+    """Reject a consistently located form with incompatible printing before dense ECC."""
+    # Keep at least 128 pixels per axis on both sides of the quarter-scale probe.
+    min_side = 4 * 128
+    if min(*flat.small_template.shape, *flat.small_image.shape) < min_side:
+        return None
+    h, w = flat.template.shape
+    corners = np.float32([[(0, 0), (w, 0), (w, h), (0, h)]])
+    # _coarse_ecc downsamples once more, so the probe sees 1/16 of the pixels.
+    up = np.diag([2., 2., 1.])
+    down = np.diag([.5, .5, 1.])
+    fits = []
+    # Reuse the fallback solver's seeds. A well-correlated seed vetoes early rejection.
+    for get_plane, estimate in ((lambda: flat, _feature_homography),
+                                (luminance_plane, _feature_homography),
+                                (luminance_plane, _rule_homography)):
+        plane = get_plane()
+        start = plane.seed(estimate)
+        if start is None:
+            continue
+        if _seed_correlation(plane.small_image, plane.small_template, start) >= .55:
+            return None
+        try:
+            fit, correlation = _coarse_ecc(
+                cv2.pyrDown(plane.small_image), cv2.pyrDown(plane.small_template),
+                down @ start @ up, (_ECC_CRITERIA[0], 15, .0005), 0,
+            )
+        except cv2.error:
+            # A failed probe contributes no evidence in either direction.
+            continue
+        if not np.isfinite(correlation) or correlation >= .68 or not np.isfinite(fit).all():
+            return None
+        matrix = plane.to_camera(up @ fit @ down)
+        score, visible = luminance_plane().verify(matrix, paper)
+        # Leave two percentage points below the local warp floor (.75) for refinement.
+        if score >= .73:
+            return None
+        projected = cv2.perspectiveTransform(corners, matrix)
+        if (score >= .25 and visible.mean() >= .60 and cv2.isContourConvex(projected)
+                and cv2.contourArea(projected, oriented=True) > 0):
+            # A large camera frame can still contain a small ballot.
+            edges = projected - np.roll(projected, 1, axis=1)
+            if np.linalg.norm(edges, axis=-1).min() * plane.image_scale < min_side:
+                return None
+            fits.append((score, projected))
+
+    # Require two estimates to locate the same area of the photograph.
+    # Never pass a provisional transform on to candidate attribution.
+    for (a, first), (b, second) in combinations(fits, 2):
+        distances = np.linalg.norm(first - second, axis=-1)
+        if distances.mean() <= .07 * min(flat.image.shape):
+            return Alignment(None, None, max(a, b), "初步比對發現印刷配置不符，請確認選票版型或重新拍攝。")
+    return None
 
 
 def _preview_ecc(flat, seed):
