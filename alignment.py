@@ -291,24 +291,59 @@ def _print_contrast(gray):
     return cv2.subtract(cv2.GaussianBlur(smooth, (0, 0), 6), smooth, dtype=cv2.CV_16S)
 
 
+class _TemplatePrint:
+    """Fixed printing on one grayscale template, computed as each path needs it."""
+
+    def __init__(self, shape, pixels):
+        self.gray = np.frombuffer(pixels, np.uint8).reshape(shape)
+
+    @cached_property
+    def strong(self):
+        return _print_contrast(self.gray) > 24
+
+    @cached_property
+    def points(self):
+        y, x = np.nonzero(self.strong)
+        step = max(1, len(x) // 4000)
+        return np.float32(np.column_stack((x[::step], y[::step]))).reshape(-1, 1, 2)
+
+    @cached_property
+    def frames(self):
+        return _rule_frames(self.gray)
+
+    @cached_property
+    def corners(self):
+        return cv2.goodFeaturesToTrack(self.gray, 600, .01, 12)
+
+    @cached_property
+    def uniform(self):
+        kernel = np.ones((5, 5), np.uint8)
+        return cv2.morphologyEx(self.gray, cv2.MORPH_GRADIENT, kernel) == 0
+
+
+@lru_cache(maxsize=2)
+def _template_print(shape, pixels):
+    # The frame solver and the fallback can use different grayscale planes.
+    return _TemplatePrint(shape, pixels)
+
+
 def _rule_homography(image, template):
     image_frames = _rule_frames(image)
     if not image_frames:
         return None
     # Rank cell correspondences on printing across the form; identical cells
     # on their own cannot tell which candidate column they belong to.
-    y, x = np.nonzero(_print_contrast(template) > 24)
-    if len(x) < 40:
+    reference = _template_print(template.shape, template.tobytes())
+    points = reference.points
+    if len(points) < 40:
         return None
-    step = max(1, len(x) // 4000)
-    points = np.float32(np.column_stack((x[::step], y[::step]))).reshape(-1, 1, 2)
     near = cv2.dilate(_print_contrast(image), np.ones((5, 5), np.uint8))
     # Both contours have the same winding, but the camera's top-left corner
     # can correspond to any of the four template corners after rotation.
     targets = [(shift, np.roll(frame, shift, axis=0)) for frame in image_frames for shift in range(4)]
     scores = [0] * 4
     best_score, best = 0, None
-    for source in _rule_frames(template):
+    for source in reference.frames:
         for shift, target in targets:
             matrix = cv2.getPerspectiveTransform(source, target)
             coords = cv2.perspectiveTransform(points, matrix).reshape(-1, 2)
@@ -537,7 +572,7 @@ def _refine_local_warp(rgb, size, pixels, planar, zones, min_score, *, page_prin
 
 def _track_printed_corners(reference, scene, seed):
     """Correct the extrapolation from a single frame using widely spaced print."""
-    corners = cv2.goodFeaturesToTrack(reference, 600, .01, 12)
+    corners = _template_print(reference.shape, reference.tobytes()).corners
     if corners is None or len(corners) < 12:
         return None
     page = cv2.warpPerspective(scene, seed, reference.shape[::-1],
@@ -593,35 +628,47 @@ def _align_by_rules(rgb, template, pixels, min_score, zones):
     return None
 
 
+@lru_cache(maxsize=1)
+def _zone_anchors(reference, dtype, pixels):
+    """Flat indices of printed pixels along each zone boundary, including holes."""
+    zones = np.frombuffer(pixels, dtype).reshape(reference.gray.shape)
+    rim = np.ones((11, 11), np.uint8)
+    anchors = []
+    for label in np.flatnonzero(np.bincount(zones.ravel())):
+        if label == 0:
+            continue
+        border = cv2.morphologyEx(np.uint8(zones == label), cv2.MORPH_GRADIENT, rim)
+        indices = np.flatnonzero(reference.strong & (border != 0))
+        if indices.size >= 40:
+            anchors.append((label, indices))
+    return tuple(anchors)
+
+
 def _check_registration(result, template, zones):
     """Check local print support and missing margins on the final template grid."""
-    ref = np.asarray(template.convert("L"))
+    reference = _template_print(template.size[::-1], template.convert("L").tobytes())
+    ref = reference.gray
     observed = np.asarray(result.image.convert("L"))
     kernel = np.ones((5, 5), np.uint8)
     if zones is not None:
         # A strong global score can hide a displaced or missing cell. Use
         # the same ridge evidence as frame matching, only where the template
         # actually has printing near a zone boundary (including holes).
-        expected = _print_contrast(ref) > 24
-        if result.visible is not None:
-            expected &= result.visible
         near = cv2.dilate(_print_contrast(normalize_lighting(observed)), kernel) > 16
-        rim = np.ones((11, 11), np.uint8)
-        for label in np.flatnonzero(np.bincount(zones.ravel())):
-            if label == 0:
-                continue
-            border = cv2.morphologyEx(np.uint8(zones == label), cv2.MORPH_GRADIENT, rim)
-            anchors = expected & (border != 0)
-            count = np.count_nonzero(anchors)
-            if count >= 40 and np.count_nonzero(anchors & near) < count / 2:
+        for label, indices in _zone_anchors(reference, zones.dtype, zones.tobytes()):
+            # Visibility belongs to this photo only. Never edit the cached anchors.
+            if result.visible is not None:
+                indices = indices[result.visible.ravel()[indices]]
+            count = indices.size
+            if count >= 40 and np.count_nonzero(near.ravel()[indices]) < count / 2:
                 return Alignment(None, result.matrix, result.score,
                                  f"第 {label} 欄邊界附近的印刷與票樣不符，請核對版型或重新拍攝。")
 
     # Compare only locally uniform reference pixels. Allow a global exposure
     # shift and the measured variation across the image, in either direction.
-    uniform = cv2.morphologyEx(ref, cv2.MORPH_GRADIENT, kernel) == 0
+    uniform = reference.uniform
     if result.visible is not None:
-        uniform &= result.visible
+        uniform = uniform & result.visible
     residual = cv2.subtract(observed, ref, dtype=cv2.CV_16S)
     sample = residual[::4, ::4][uniform[::4, ::4]]
     if not sample.size:

@@ -637,6 +637,49 @@ class AlignmentTests(unittest.TestCase):
         template.paste("red", (10, 10, 60, 60))
         self.assertFalse(np.array_equal(first[0], reference()[0]))
 
+    def test_repeated_photos_reuse_only_template_features(self):
+        template = self.layout.template
+        zones = self.layout.labels
+        photo, _ = photograph(template, [(97, 85), (1115, 60), (1030, 730), (148, 711)],
+                              (1231, 803))
+        for cache in (alignment._template_print, alignment._zone_anchors):
+            cache.cache_clear()
+            self.addCleanup(cache.cache_clear)
+        with (patch.object(cv2, "goodFeaturesToTrack", wraps=cv2.goodFeaturesToTrack) as corners,
+              patch.object(alignment, "_rule_frames", wraps=alignment._rule_frames) as frames):
+            first = align_to_template(photo, template, zones=zones)
+            second = align_to_template(photo.copy(), template.copy(), zones=zones.copy())
+        self.assertTrue(first.ok, first.message)
+        self.assertEqual(corners.call_count, 1)
+        self.assertEqual(frames.call_count, 3)  # One template and two camera images.
+        self.assertEqual(alignment._zone_anchors.cache_info().hits, 1)
+        self.assertEqual(first.score, second.score)
+        for key in ("image", "matrix", "offsets", "visible"):
+            np.testing.assert_array_equal(getattr(first, key), getattr(second, key))
+
+    def test_zone_anchors_follow_template_and_mask_edits_and_photo_visibility(self):
+        template = Image.new("RGB", (240, 160), "white")
+        page = template.copy()
+        zones = np.zeros((160, 240), np.uint8)
+        zones[20:140, 20:220] = 3
+        zones[60:100, 90:150] = 0
+
+        def check(visible=None):
+            fit = Alignment(page, np.eye(3), 1., "", visible=visible)
+            return alignment._check_registration(fit, template, zones)
+
+        self.assertTrue(check().ok)
+        # The only printed frame surrounds a hole inside the third zone.
+        template.paste("black", (90, 60, 150, 100))
+        template.paste("white", (93, 63, 147, 97))
+        self.assertIn("第 3 欄", check().message)
+        visible = np.ones_like(zones, bool)
+        visible[50:110, 80:160] = False
+        self.assertTrue(check(visible).ok)
+        self.assertIn("第 3 欄", check().message)
+        zones[60:100, 90:150] = 3
+        self.assertTrue(check().ok)
+
     def test_curved_photo_maps_zone_boundaries_and_rejects_clipped_zone(self):
         template = self.layout.template.resize((800, 560))
         zones = cv2.resize(self.layout.labels, template.size, interpolation=cv2.INTER_NEAREST)
