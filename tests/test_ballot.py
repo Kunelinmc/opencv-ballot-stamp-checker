@@ -125,7 +125,19 @@ class BallotTests(unittest.TestCase):
                 self.assertTrue(marks)
                 self.assertTrue(all(m.kind == MarkKind.UNKNOWN_SHAPE for m in marks))
 
-    def test_displaced_print_is_excluded_but_an_added_pen_stroke_survives(self):
+    def test_registered_scan_ignores_black_and_blue_strokes_but_keeps_red(self):
+        blank = Image.new("RGB", (160, 120), "white")
+        page = blank.copy()
+        pen = ImageDraw.Draw(page)
+        pen.line((20, 20, 70, 36), fill="black", width=3)
+        pen.line((20, 50, 70, 66), fill="blue", width=3)
+        self.assertEqual(find_marks(page, blank), [])
+        pen.line((20, 80, 70, 96), fill="#ad2534", width=3)
+        mark, = find_marks(page, blank)
+        self.assertEqual(mark.kind, MarkKind.UNKNOWN_SHAPE)
+        self.assertGreaterEqual(mark.box[1], 79)
+
+    def test_camera_ignores_displaced_print_and_added_pen_stroke(self):
         ref = np.full((180, 220, 3), 255, np.uint8)
         photo = np.full_like(ref, 216)
         for image, bottom in ((ref, 78), (photo, 86)):
@@ -133,11 +145,9 @@ class BallotTests(unittest.TestCase):
             cv2.line(image, (115, 37), (115, bottom), (20, 20, 20), 3)
         cv2.line(photo, (136, 71), (149, 73), (28, 25, 30), 2)
         marks = find_marks(Image.fromarray(photo), Image.fromarray(ref))
-        self.assertEqual([m.kind for m in marks], [MarkKind.DARK_STROKE])
-        x, y, r, b = marks[0].box
-        self.assertTrue(x <= 136 <= 149 <= r and y <= 71 <= 73 <= b)
+        self.assertEqual(marks, [])
 
-    def test_bowed_rule_is_excluded_but_a_parallel_pen_stroke_survives(self):
+    def test_camera_ignores_bowed_rule_and_parallel_pen_stroke(self):
         ref = np.full((600, 480, 3), 255, np.uint8)
         photo = np.full_like(ref, 210)
         for page, offset in ((ref, 0), (photo, 9)):
@@ -150,7 +160,7 @@ class BallotTests(unittest.TestCase):
                 with self.subTest(intact=intact, transpose=transpose):
                     pair = (photo, ref) if not transpose else (cv2.transpose(photo), cv2.transpose(ref))
                     marks = find_marks(*(Image.fromarray(p) for p in pair))
-                    self.assertEqual([m.kind for m in marks], [MarkKind.DARK_STROKE] if intact else [])
+                    self.assertEqual(marks, [])
 
     def test_hand_drawn_mark_rotated_and_scaled(self):
         glyph = Image.new("RGB", (100, 100), "white")
@@ -175,7 +185,7 @@ class BallotTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.assertEqual(classify_shape(glyph), "形狀待查")
 
-    def test_camera_color_cast_keeps_a_thin_added_pen_stroke(self):
+    def test_camera_ignores_thin_pen_stroke_under_color_cast(self):
         blank = Image.new("RGB", (260, 160), "white")
         ImageDraw.Draw(blank).rectangle((16, 20, 241, 140), outline="black", width=2)
         page = blank.copy()
@@ -184,9 +194,7 @@ class BallotTests(unittest.TestCase):
         noise = np.random.default_rng(504).normal(0, 5, (page.height, page.width, 1))
         photo = Image.fromarray(np.clip(np.asarray(page) * gains + noise, 0, 255).astype(np.uint8))
         marks = find_marks(photo, blank)
-        self.assertEqual([mark.kind for mark in marks], ["新增深色筆跡"])
-        x, y, right, bottom = marks[0].box
-        self.assertTrue(x <= 79 and right >= 112 and y <= 56 and bottom >= 66)
+        self.assertEqual(marks, [])
 
     def test_round_private_seal(self):
         sheet = Image.new("RGB", (120, 140), "white")

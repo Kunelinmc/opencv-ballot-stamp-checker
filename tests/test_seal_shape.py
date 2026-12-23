@@ -37,4 +37,4 @@ class CameraSealTests(unittest.TestCase):
                 elif symbol == "bars":
                     for y in (21, 38):
                         cv2.line(mask, (9, y), (27, y), .8, 2)
-                self.assertEqual(self.photograph(mask), ["新增深色筆跡"])
+                self.assertEqual(self.photograph(mask), [])

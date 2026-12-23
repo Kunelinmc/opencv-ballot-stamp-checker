@@ -34,13 +34,13 @@ class AlignmentTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertTrue(np.array_equal(np.asarray(result.image), np.asarray(page)))
 
-    def test_missing_bottom_margin_does_not_darken_paper_or_hide_real_ink(self):
+    def test_missing_bottom_margin_does_not_darken_paper_or_hide_red_ink(self):
         # The candidate areas are complete. Only the unprinted margin is clipped.
         page = (np.asarray(self.layout.template)[:-20] * .5).astype(np.uint8)
         for marked in (False, True):
             with self.subTest(marked=marked):
                 if marked:
-                    page[1089:1095, 240:300] = 10
+                    page[1089:1095, 240:300] = (95, 15, 15)
                 ballot = prepare_ballot(Image.fromarray(page), self.layout)
                 self.assertIsNone(ballot.retake)
                 self.assertFalse(ballot.alignment.visible[-1, 270])
@@ -51,7 +51,7 @@ class AlignmentTests(unittest.TestCase):
                     self.assertTrue(x <= 270 <= r and y <= 1092 <= b)
                     self.assertEqual(ballot.summary.state, VoteStatus.REVIEW)
 
-    def test_bowed_rule_with_adjacent_ink_requires_review(self):
+    def test_dark_stroke_beside_bowed_rule_does_not_change_stamp_reading(self):
         page = np.array(self.layout.template)
         # Bend the first column's left rule six pixels into the voting area.
         for y in range(58, 230):
@@ -60,8 +60,6 @@ class AlignmentTests(unittest.TestCase):
             page[y, 726+shift:730+shift] = 0
         page = (page * np.linspace(.70, .82, page.shape[1])[None, :, None]).astype(np.uint8)
         stamp(page, 848, 150)
-        # Smoothing can close a one-pixel gap. Ink touching the rule instead
-        # leaves a single stripe that is wider than the printed line.
         for gap, width in ((0, 0), (1, 2), (1, 1), (0, 2)):
             with self.subTest(gap=gap, width=width):
                 photo = page.copy()
@@ -69,11 +67,9 @@ class AlignmentTests(unittest.TestCase):
                 photo[90:200, start:start+width] = 5
                 ballot = prepare_ballot(Image.fromarray(photo), self.layout)
                 self.assertIsNone(ballot.retake)
-                expected = [MarkKind.OFFICIAL]
-                if width:
-                    expected.append(MarkKind.DARK_STROKE)
-                self.assertCountEqual([mark.kind for mark in ballot.marks], expected)
-                self.assertEqual(ballot.summary.state, VoteStatus.REVIEW if width else VoteStatus.VALID)
+                self.assertEqual([mark.kind for mark in ballot.marks], [MarkKind.OFFICIAL])
+                self.assertEqual(ballot.summary.state, VoteStatus.VALID)
+                self.assertEqual(ballot.summary.reading.names, (self.layout.names[0],))
 
     def test_mismatched_print_stops_before_dense_ecc_without_attribution(self):
         def stamped_photo(template):
