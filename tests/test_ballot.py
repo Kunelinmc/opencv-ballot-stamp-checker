@@ -137,6 +137,21 @@ class BallotTests(unittest.TestCase):
         x, y, r, b = marks[0].box
         self.assertTrue(x <= 136 <= 149 <= r and y <= 71 <= 73 <= b)
 
+    def test_bowed_rule_is_excluded_but_a_parallel_pen_stroke_survives(self):
+        ref = np.full((600, 480, 3), 255, np.uint8)
+        photo = np.full_like(ref, 210)
+        for page, offset in ((ref, 0), (photo, 9)):
+            cv2.line(page, (80, 70), (80 + offset, 520), (25,) * 3, 3)
+            cv2.line(page, (80 + offset, 520), (320, 520), (25,) * 3, 3)
+        for intact in (False, True):
+            if intact:
+                cv2.line(photo, (80, 70), (80, 520), (25,) * 3, 3)
+            for transpose in (False, True):
+                with self.subTest(intact=intact, transpose=transpose):
+                    pair = (photo, ref) if not transpose else (cv2.transpose(photo), cv2.transpose(ref))
+                    marks = find_marks(*(Image.fromarray(p) for p in pair))
+                    self.assertEqual([m.kind for m in marks], [MarkKind.DARK_STROKE] if intact else [])
+
     def test_hand_drawn_mark_rotated_and_scaled(self):
         glyph = Image.new("RGB", (100, 100), "white")
         pen = ImageDraw.Draw(glyph)

@@ -1,3 +1,4 @@
+import json
 import tempfile
 import tkinter as tk
 import unittest
@@ -11,7 +12,7 @@ from PIL import Image, ImageDraw, ImageTk
 
 from app import BallotPanel, main
 from models import Retake, RetakeCode, load_photo
-from tests.helpers import BLANK_TEMPLATE, NAMES, new_test_root, wait_for_ballot, wait_for_tk
+from tests.helpers import BLANK_TEMPLATE, LAYOUT, NAMES, mismatched_form, new_test_root, wait_for_ballot, wait_for_tk
 
 
 def stamped_page(template, x):
@@ -67,7 +68,7 @@ class AppStartupTests(unittest.TestCase):
         root.geometry("1170x678")
         panel = BallotPanel(root)
         panel.pack(fill="both", expand=True)
-        panel.install_image("stamp.png", stamped_page(panel.layout.template, 855))
+        panel.install_image("stamp.png", stamped_page(panel.layout.template, 1400))
         wait_for_ballot(panel)
         self.assertEqual(panel.state.get(), "位置初判有效")
         self.assertEqual(panel.result.names, (NAMES[2],))
@@ -84,7 +85,7 @@ class AppStartupTests(unittest.TestCase):
         root.update()
         self.assertEqual(view.yview()[1], 1)
 
-        panel.install_image("edge.png", stamped_page(panel.layout.template, 940))
+        panel.install_image("edge.png", stamped_page(panel.layout.template, 1532))
         wait_for_ballot(panel)
         self.assertEqual(panel.state.get(), "需複核")
         self.assertEqual(panel.result.names, ())
@@ -121,13 +122,53 @@ class BallotPanelTests(unittest.TestCase):
         self.window = BallotPanel(root)
         wait_for_ballot(self.window)
 
+    def test_mismatched_print_then_matching_photo(self):
+        panel = self.window
+        panel.install_image("scan.png", stamped_page(mismatched_form(panel.layout.template), 848))
+        wait_for_ballot(panel)
+        self.assertIsNone(panel.active_layout)
+        self.assertEqual(panel.retake.code, RetakeCode.ALIGN_FAILED)
+        self.assertEqual(panel.result.names, ())
+        panel.install_image("scan.png", stamped_page(panel.layout.template, 848))
+        wait_for_ballot(panel)
+        self.assertIs(panel.active_layout, panel.layout)
+        self.assertEqual(panel.result.names, (NAMES[0],))
+
+    def test_manual_mask_requires_a_template(self):
+        panel = self.window
+        original = panel.layout
+        missing_template = replace(original, template=None)
+        with patch("app.filedialog.askopenfilename", return_value=str(LAYOUT)), \
+             patch("app.load_layout", return_value=missing_template), \
+             patch("app.messagebox.showinfo"), patch("app.messagebox.showerror") as error:
+            panel.choose_layout()
+        error.assert_called_once()
+        self.assertIs(panel.layout, original)
+
+    def test_manual_layout_uses_its_own_template_and_mask(self):
+        panel = self.window
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            Image.new("RGB", (120, 80), "white").save(folder / "空白.png")
+            Image.new("RGB", (120, 80), "red").save(folder / "區域.png")
+            spec = {"template": "空白.png", "mask": "區域.png",
+                    "zones": [{"color": "#FF0000", "name": "A"}]}
+            path = folder / "名單.json"
+            path.write_text(json.dumps(spec), encoding="utf-8")
+            with patch("app.filedialog.askopenfilename", return_value=str(path)), \
+                 patch("app.messagebox.showinfo"), patch("app.messagebox.showerror") as error:
+                panel.choose_layout()
+            error.assert_not_called()
+        self.assertEqual(panel.layout.names, ("A",))
+        self.assertEqual(panel.layout.template.size, (120, 80))
+
     def test_open_file_keeps_tk_responsive_during_recognition(self):
         panel = self.window
         ui_thread = get_ident()
         threads = []
         started, release, responded = Event(), Event(), Event()
 
-        def slow_find_marks(image, blank):
+        def slow_find_marks(image, blank, *, visible=None):
             threads.append(get_ident())
             started.set()
             if release.wait(4):
@@ -286,7 +327,7 @@ class BallotPanelTests(unittest.TestCase):
     def test_zone_outline_shows_holes_and_disconnected_regions(self):
         panel = self.window
         labels = panel.layout.labels.copy()
-        labels[110:195, 636:713] = 0
+        labels[110:195, 1036:1113] = 0
         labels[100:115, 100:115] = 1
         panel.layout = replace(panel.layout, labels=labels)
         panel.load(BLANK_TEMPLATE)
@@ -297,7 +338,7 @@ class BallotPanelTests(unittest.TestCase):
         outlines = [panel.canvas.coords(item) for item in panel.canvas.find_all()
                     if panel.canvas.type(item) in ("line", "polygon")]
         bounds = [(min(p[::2]), min(p[1::2]), max(p[::2]), max(p[1::2])) for p in outlines]
-        for expected in ((636, 110, 713, 195), (100, 100, 115, 115)):
+        for expected in ((1036, 110, 1113, 195), (100, 100, 115, 115)):
             self.assertTrue(any(np.allclose(box, expected, atol=2) for box in bounds), bounds)
 
     def test_candidate_fields_are_read_only(self):

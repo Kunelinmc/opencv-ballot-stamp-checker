@@ -12,7 +12,7 @@ dependencies = [
     "Pillow>=10.0.1",
 ]
 
-[tool.hatch.build.targets.wheel]
+[tool.hatch.build]
 only-include = [
     "models.py",
     "alignment.py",
@@ -22,10 +22,11 @@ only-include = [
     "ballot_canvas.py",
     "app.py",
     "webcam.py",
-    "assets/ballot-blank.png",
-    "assets/ballot-layout.json",
-    "assets/ballot-zones.png",
     "assets/ballot-blank-v2.png",
     "assets/ballot-layout-v2.json",
     "assets/ballot-zones-v2.png",
 ]
+
+[tool.hatch.build.targets.sdist.force-include]
+"README.md" = "README.md"
+"start.cmd" = "start.cmd"

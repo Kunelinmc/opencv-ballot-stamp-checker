@@ -106,7 +106,7 @@ class BallotPanel(tk.Frame):
         self.marks = []
         self.active_layout = None
         try:
-            self.layout = load_layout(ASSETS / "ballot-layout.json")
+            self.layout = load_layout(ASSETS / "ballot-layout-v2.json")
         except (ValueError, OSError, KeyError) as error:
             self.layout = None
             print(f"無法載入預設分區設定：{error}")

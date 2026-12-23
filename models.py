@@ -124,6 +124,8 @@ class Alignment:
     message: str
     incomplete: bool = False  # part of the required area lies outside the scan
     offsets: np.ndarray | None = field(default=None, repr=False, compare=False)
+    # True for samples inside the camera frame. None means full coverage.
+    visible: np.ndarray | None = field(default=None, repr=False, compare=False)
 
     @property
     def ok(self):

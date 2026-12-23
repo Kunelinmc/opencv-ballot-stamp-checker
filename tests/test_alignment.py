@@ -9,9 +9,9 @@ import alignment
 from alignment import align_to_template
 from ballot_service import prepare_ballot
 from layout import load_layout
-from models import Alignment, Layout, RetakeCode, VoteStatus
+from models import Alignment, Layout, MarkKind, RetakeCode, VoteStatus
 from tests import benchmark_alignment
-from tests.helpers import LAYOUT, photograph
+from tests.helpers import LAYOUT, mismatched_form, photograph
 
 
 def stamp(page, x, y, radius=29, thickness=3):
@@ -34,29 +34,70 @@ class AlignmentTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertTrue(np.array_equal(np.asarray(result.image), np.asarray(page)))
 
-    def test_cross_layout_photos_stop_before_dense_ecc_without_attribution(self):
-        other = load_layout(LAYOUT.with_name("ballot-layout-v2.json"))
-        for correct, wrong, x in ((self.layout, other, 540), (other, self.layout, 848)):
-            page = np.array(correct.template)
-            stamp(page, x, 150)
-            photo, _ = photograph(Image.fromarray(page), [(112, 72), (1424, 67), (1440, 986), (128, 1064)],
-                                  (1600, 1120))
-            with self.subTest(layout=correct.size):
-                good = prepare_ballot(photo, correct)
-                self.assertEqual(good.summary.state, VoteStatus.VALID)
-                self.assertEqual(good.summary.reading.names, (correct.names[0],))
-                with patch.object(alignment, "_align_once", side_effect=AssertionError("dense retry")):
-                    rejected = prepare_ballot(photo, wrong)
-                self.assertEqual(rejected.retake.code, RetakeCode.ALIGN_FAILED)
-                self.assertIsNone(rejected.alignment.image)
-                self.assertIsNone(rejected.alignment.matrix)
-                self.assertFalse(rejected.marks)
-                self.assertEqual(rejected.summary.reading.status, VoteStatus.UNREAD)
-                self.assertFalse(rejected.summary.reading.names)
+    def test_missing_bottom_margin_does_not_darken_paper_or_hide_real_ink(self):
+        # The candidate areas are complete. Only the unprinted margin is clipped.
+        page = (np.asarray(self.layout.template)[:-20] * .5).astype(np.uint8)
+        for marked in (False, True):
+            with self.subTest(marked=marked):
+                if marked:
+                    page[1089:1095, 240:300] = 10
+                ballot = prepare_ballot(Image.fromarray(page), self.layout)
+                self.assertIsNone(ballot.retake)
+                self.assertFalse(ballot.alignment.visible[-1, 270])
+                self.assertTrue(ballot.alignment.visible[1092, 270])
+                self.assertEqual(len(ballot.marks), int(marked))
+                if marked:
+                    x, y, r, b = ballot.marks[0].box
+                    self.assertTrue(x <= 270 <= r and y <= 1092 <= b)
+                    self.assertEqual(ballot.summary.state, VoteStatus.REVIEW)
+
+    def test_bowed_rule_with_adjacent_ink_requires_review(self):
+        page = np.array(self.layout.template)
+        # Bend the first column's left rule six pixels into the voting area.
+        for y in range(58, 230):
+            shift = min(6, round((y - 58) / 4), round((229 - y) / 4))
+            page[y, 726:730] = 255
+            page[y, 726+shift:730+shift] = 0
+        page = (page * np.linspace(.70, .82, page.shape[1])[None, :, None]).astype(np.uint8)
+        stamp(page, 848, 150)
+        # Smoothing can close a one-pixel gap. Ink touching the rule instead
+        # leaves a single stripe that is wider than the printed line.
+        for gap, width in ((0, 0), (1, 2), (1, 1), (0, 2)):
+            with self.subTest(gap=gap, width=width):
+                photo = page.copy()
+                start = 736 + gap
+                photo[90:200, start:start+width] = 5
+                ballot = prepare_ballot(Image.fromarray(photo), self.layout)
+                self.assertIsNone(ballot.retake)
+                expected = [MarkKind.OFFICIAL]
+                if width:
+                    expected.append(MarkKind.DARK_STROKE)
+                self.assertCountEqual([mark.kind for mark in ballot.marks], expected)
+                self.assertEqual(ballot.summary.state, VoteStatus.REVIEW if width else VoteStatus.VALID)
+
+    def test_mismatched_print_stops_before_dense_ecc_without_attribution(self):
+        def stamped_photo(template):
+            page = np.array(template)
+            stamp(page, 848, 150)
+            quad = [(112, 72), (1424, 67), (1440, 986), (128, 1064)]
+            return photograph(Image.fromarray(page), quad, self.layout.size)[0]
+
+        good = prepare_ballot(stamped_photo(self.layout.template), self.layout)
+        self.assertEqual(good.summary.state, VoteStatus.VALID)
+        self.assertEqual(good.summary.reading.names, (self.layout.names[0],))
+        photo = stamped_photo(mismatched_form(self.layout.template))
+        with patch.object(alignment, "_align_once", side_effect=AssertionError("dense retry")):
+            rejected = prepare_ballot(photo, self.layout)
+        self.assertEqual(rejected.retake.code, RetakeCode.ALIGN_FAILED)
+        self.assertIsNone(rejected.alignment.image)
+        self.assertIsNone(rejected.alignment.matrix)
+        self.assertFalse(rejected.marks)
+        self.assertEqual(rejected.summary.reading.status, VoteStatus.UNREAD)
+        self.assertFalse(rejected.summary.reading.names)
 
     def test_benchmark_original_is_independent_of_early_layout_rejection(self):
         page = np.array(self.layout.template)
-        stamp(page, 540, 150)
+        stamp(page, 848, 150)
         photo = ImageOps.expand(Image.fromarray(page), 50, "white")
         # Simulate a false rejection after frame matching falls back to features.
         rejection = Alignment(None, None, .5, "layout mismatch")
@@ -70,7 +111,7 @@ class AlignmentTests(unittest.TestCase):
 
     def test_small_warped_ballot_recovers_with_and_without_background(self):
         page = np.array(self.layout.template)
-        stamp(page, 540, 150)
+        stamp(page, 848, 150)
         h, w = page.shape[:2]
         y, x = np.indices((h, w), np.float32)
         # Slight changes in the ripples move thin rules across sampling boundaries.
@@ -90,7 +131,7 @@ class AlignmentTests(unittest.TestCase):
             with self.subTest(marked=marked):
                 page = np.array(self.layout.template)
                 if marked:
-                    stamp(page, 540, 150)
+                    stamp(page, 848, 150)
                 photo = cv2.resize(page, None, fx=.4, fy=.4, interpolation=cv2.INTER_AREA)
                 ballot = prepare_ballot(Image.fromarray(photo), self.layout)
                 self.assertIsNone(ballot.retake, ballot.note)
@@ -102,8 +143,8 @@ class AlignmentTests(unittest.TestCase):
         for loss, scale in ((.15, 1.), (.3, .4), (.8, 1.)):
             with self.subTest(loss=loss, scale=scale):
                 page = np.array(self.layout.template)
-                stamp(page, 540, 150)
-                area = page[90:228, 620:779]
+                stamp(page, 848, 150)
+                area = page[48:240, 990:1258]
                 area[:] = area * (1 - loss) + 255 * loss
                 photo = cv2.resize(page, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
                 ballot = prepare_ballot(Image.fromarray(photo), self.layout)
@@ -115,7 +156,7 @@ class AlignmentTests(unittest.TestCase):
     def test_highlight_between_intact_rules_can_hide_a_stamp(self):
         page = np.array(self.layout.template) * .82
         y, x = np.indices(page.shape[:2])
-        flare = np.clip((48 - np.hypot(x - 857, y - 152)) / 8, 0, 1)
+        flare = np.clip((48 - np.hypot(x - 1400, y - 144)) / 8, 0, 1)
         photo = Image.fromarray(np.minimum(255, page + 255 * flare[..., None]).astype(np.uint8))
         issue = alignment.capture_issue(Alignment(photo, np.eye(3), 1., ""), self.layout)
         self.assertIsNotNone(issue)
@@ -160,7 +201,7 @@ class AlignmentTests(unittest.TestCase):
         template = self.layout.template
         quad = [(97, 85), (1115, 60), (1030, 730), (148, 711)]
         photo, camera = photograph(template, quad, (1231, 803))
-        points = np.float32([[[480, 110], [605, 680], [795, 110], [920, 680]]])
+        points = np.float32([[[733, 68], [962, 990], [1285, 68], [1514, 990]]])
         expected = cv2.perspectiveTransform(points, camera)
         for turns in range(4):
             with (self.subTest(turns=turns),
@@ -221,7 +262,7 @@ class AlignmentTests(unittest.TestCase):
 
     def test_added_stamps_cannot_trigger_local_warp_on_a_flat_page(self):
         page = np.array(self.layout.template)
-        for x in (540, 700):
+        for x in (848, 1124):
             stamp(page, x, 142)
         photo, _ = photograph(Image.fromarray(page), [(97, 85), (1115, 60), (1030, 730), (148, 711)],
                               (1231, 803))
@@ -235,7 +276,7 @@ class AlignmentTests(unittest.TestCase):
     def test_fallback_cannot_count_ink_removal_as_a_warp_improvement(self):
         template = self.layout.template
         page = np.array(template)
-        for x in (540, 700):
+        for x in (848, 1124):
             stamp(page, x, 142)
         # The fallback's earlier score included the two stamps. No geometric
         # correction can improve the neutral print on this exact grid.
@@ -295,7 +336,7 @@ class AlignmentTests(unittest.TestCase):
                 np.testing.assert_array_equal(result.image, page)
 
     def test_registered_print_cannot_hide_a_missing_strip_of_paper(self):
-        template = self.layout.template.resize((608, 378))
+        template = self.layout.template.resize((800, 560))
         page = np.asarray(template).copy()
         page[:16] = (65, 65, 65)
         zones = cv2.resize(self.layout.labels, template.size, interpolation=cv2.INTER_NEAREST)
@@ -305,15 +346,15 @@ class AlignmentTests(unittest.TestCase):
         self.assertTrue(result.incomplete, result.message)
 
     def test_paper_mask_excludes_desk_but_keeps_ink_and_checks_zone_coverage(self):
-        template = self.layout.template.resize((608, 378))
+        template = self.layout.template.resize((800, 560))
         page = np.asarray(template).copy()
         cv2.circle(page, (102, 32), 10, (170, 25, 40), 3)
         # The template has a white margin above its printing. In the camera
         # this part of the template grid projects onto a strip of wood.
-        y, x = np.indices((468, 708))
+        y, x = np.indices((650, 900))
         grain = (12 * np.sin(x / 7 + np.sin(y / 19))).astype(np.int16)
         desk = np.uint8(np.array([108, 72, 48]) + grain[..., None])
-        desk[62:428, 50:658] = page[12:]
+        desk[62:610, 50:850] = page[12:]
         photo = Image.fromarray(desk)
         zones = cv2.resize(self.layout.labels, template.size, interpolation=cv2.INTER_NEAREST)
         result = align_to_template(photo, template, zones=zones)
@@ -477,7 +518,7 @@ class AlignmentTests(unittest.TestCase):
             self.assertEqual(refine.call_count, 2)
 
     def test_warp_cache_tracks_edits_to_the_blank(self):
-        template = self.layout.template.resize((304, 189))
+        template = self.layout.template.resize((400, 280))
         self.addCleanup(alignment._warp_reference.cache_clear)
 
         def reference():
@@ -489,7 +530,7 @@ class AlignmentTests(unittest.TestCase):
         self.assertFalse(np.array_equal(first[0], reference()[0]))
 
     def test_curved_photo_maps_zone_boundaries_and_rejects_clipped_zone(self):
-        template = self.layout.template.resize((608, 378))
+        template = self.layout.template.resize((800, 560))
         zones = cv2.resize(self.layout.labels, template.size, interpolation=cv2.INTER_NEAREST)
 
         def bend(y):
@@ -502,6 +543,7 @@ class AlignmentTests(unittest.TestCase):
                                    [(97, 85), (1115, 60), (1030, 730), (148, 711)], (1231, 803))
         fit = align_to_template(photo, template, zones=zones)
         self.assertTrue(fit.ok, fit.message)
+        self.assertIsNotNone(fit.offsets)
         contours, _ = cv2.findContours(np.uint8(zones != 0), cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
         points = np.concatenate(contours).astype(np.float32)
         bent = points.copy()
@@ -585,8 +627,8 @@ class AlignmentTests(unittest.TestCase):
         self.assertLess(np.abs(error).max(), 2)
 
     def test_rule_seed_handles_quarter_turns_without_features(self):
-        template = cv2.resize(np.asarray(self.layout.template.convert("L")), (608, 378))
-        corners = np.float32([[[0, 0], [607, 0], [607, 377], [0, 377]]])
+        template = cv2.resize(np.asarray(self.layout.template.convert("L")), (800, 560))
+        corners = np.float32([[[0, 0], [799, 0], [799, 559], [0, 559]]])
         image = template
         expected = corners.copy()
         for turns in range(4):

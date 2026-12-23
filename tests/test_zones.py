@@ -22,9 +22,9 @@ class ZoneMaskTests(unittest.TestCase):
         self.assertEqual(self.layout.names, NAMES)
         self.assertEqual(self.layout.size, self.layout.template.size)
         self.assertEqual([f.box for f in self.fields],
-                         [(477, 100, 608, 686), (634, 100, 765, 686), (792, 100, 923, 686)])
+                         [(730, 58, 965, 997), (1006, 58, 1241, 997), (1282, 58, 1517, 997)])
         # The stub, legend, gutters and footer belong to no candidate.
-        for x, y in ((200, 150), (415, 150), (621, 150), (779, 150), (850, 710)):
+        for x, y in ((200, 150), (625, 150), (986, 150), (1262, 150), (1400, 1020)):
             self.assertEqual(self.layout.labels[y, x], 0)
 
     def test_mask_rejects_blended_colours(self):
@@ -50,7 +50,7 @@ class ZoneMaskTests(unittest.TestCase):
                 load_layout(folder / "l.json")
 
     def test_shares_on_dividing_line(self):
-        marks = [Mark((580, 120, 663, 180), "圈選章", 80.0)]
+        marks = [Mark((926, 120, 1045, 180), "圈選章", 80.0)]
         shares = zone_shares(marks[0], self.layout.labels, 3)
         self.assertGreater(shares[1], 0.3)
         self.assertGreater(shares[2], 0.3)
@@ -59,13 +59,13 @@ class ZoneMaskTests(unittest.TestCase):
         self.assertEqual(reading.status, "需複核")
 
     def test_mark_outside_every_zone(self):
-        mark = Mark((380, 120, 440, 180), "圈選章", 80.0)  # in the legend
+        mark = Mark((595, 120, 655, 180), "圈選章", 80.0)  # in the legend
         reading = read_vote([mark], self.fields, zones=self.layout.labels)
         self.assertEqual((reading.assignments, reading.status), (((),), "需複核"))
 
     def test_zone_mask_size_mismatch(self):
         with self.assertRaises(ValueError):
-            read_vote([Mark((1200, 730, 1250, 770), "圈選章", 80.0)], self.fields, zones=self.layout.labels)
+            read_vote([Mark((1580, 1100, 1630, 1140), "圈選章", 80.0)], self.fields, zones=self.layout.labels)
 
 
 if __name__ == "__main__":

@@ -6,13 +6,23 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
-BLANK_TEMPLATE = ASSETS / "ballot-blank.png"
-LAYOUT = ASSETS / "ballot-layout.json"
+BLANK_TEMPLATE = ASSETS / "ballot-blank-v2.png"
+LAYOUT = ASSETS / "ballot-layout-v2.json"
 
 NAMES = ("1 林甲辰", "2 陳乙安", "3 吳丙禾")
+
+
+def mismatched_form(template):
+    """Keep the stub and replace the candidate columns with a different grid."""
+    page = np.array(template)
+    page[:, 700:] = 255
+    for x in range(720, 1531, 135):
+        cv2.line(page, (x, 80), (x, 1020), (0,) * 3, 4)
+    for y in np.linspace(80, 1020, 7, dtype=int):
+        cv2.line(page, (720, y), (1530, y), (0,) * 3, 4)
+    return Image.fromarray(page)
 
 
 def new_test_root():

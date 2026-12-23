@@ -489,32 +489,71 @@ def _resolve_red_marks(marks, red, *, red_on_print=None):
     return [_cross_check_stamp(mark) for mark in result]
 
 
+_MIN_CAMERA_STROKE_LENGTH = 10
+
+
+def _rule_profiles(window, pad):
+    """Return cross-sections perpendicular to the rule, omitting end padding."""
+    if window.shape[1] > window.shape[0]:
+        window = window.T
+    return window[pad:-pad]
+
+
 def _displaced_print(rgb, ref, mark):
-    """Check whether nearby printed structure predicts a small dark residual."""
+    """Check whether nearby print predicts a small residual or a bowed rule."""
     x, y, right, bottom = mark.box
     h, w = rgb.shape[:2]
     pad = max(6, min(16, round(min(h, w) / 100)))
     search = 2 * pad
     margin = pad + search
-    if (max(mark.pixels.shape) > 4*pad or x < margin or y < margin
-            or right + margin >= w or bottom + margin >= h):
+    if x < margin or y < margin or right + margin >= w or bottom + margin >= h:
+        return False
+    thickness, length = sorted(mark.pixels.shape)
+    long_rule = length > 4 * pad
+    if long_rule and (thickness > 2 * pad or length < 6 * thickness):
         return False
     window = np.s_[y-pad:bottom+pad+1, x-pad:right+pad+1]
     observed = cv2.cvtColor(rgb[window], cv2.COLOR_RGB2GRAY)
     reference = cv2.cvtColor(ref[y-margin:bottom+margin+1, x-margin:right+margin+1], cv2.COLOR_RGB2GRAY)
     support = np.ones_like(observed)
-    support[pad-1:-pad+1, pad-1:-pad+1] = 0
+    if long_rule:
+        # Require a continuous rule on the blank and a gap at its original
+        # location in the photo. A second, parallel stroke leaves it intact.
+        original = _rule_profiles(reference[search:-search, search:-search], pad)
+        scene = _rule_profiles(observed, pad)
+        rule = np.mean(original < 100, axis=0) > .95
+        if not rule.any() or np.median(scene[:, rule].astype(np.int16) - original[:, rule]) < 40:
+            return False
+        # The remaining edge of a bowed line is useful evidence. Keep it
+        # while excluding the entire suspected ink from the fit.
+        support[pad:-pad, pad:-pad] = ~mark.pixels
+    else:
+        support[pad-1:-pad+1, pad-1:-pad+1] = 0
     if observed[support != 0].std() < 15 or reference.min() >= 150:
         return False
     # Estimate displacement from surrounding print, excluding the suspect stroke.
     scores = cv2.matchTemplate(reference, observed, cv2.TM_CCOEFF_NORMED, mask=support)
     scores[~np.isfinite(scores) | (scores > 1.0001)] = -1
     _, best, _, (sx, sy) = cv2.minMaxLoc(scores)
-    if best < .78 or best - scores[search, search] < .15:
+    min_fit, min_gain = (.70, .35) if long_rule else (.78, .15)
+    if best < min_fit or best - scores[search, search] < min_gain:
         return False
+    if long_rule:
+        # Smoothing can join a pen stroke to the displaced rule. Check the
+        # raw cross-sections against the fitted rule, whose full width may
+        # have fallen outside the original window. Allow one pixel of blur
+        # and ignore intersections shorter than the minimum stroke length.
+        fitted = reference[sy:sy+observed.shape[0], sx:sx+observed.shape[1]]
+        widths = (_rule_profiles(fitted, pad) < 100).sum(axis=1)
+        dark = scene < .6 * scene.max(axis=1, keepdims=True)
+        runs = dark[:, 0] + np.count_nonzero(~dark[:, :-1] & dark[:, 1:], axis=1)
+        extra = (runs > 1) | (dark.sum(axis=1) > widths + 1)
+        if np.count_nonzero(extra) >= _MIN_CAMERA_STROKE_LENGTH:
+            return False
     yy, xx = np.nonzero(mark.pixels)
-    near = cv2.erode(reference, np.ones((5, 5), np.uint8))
-    if np.mean(near[yy+pad+sy, xx+pad+sx] < 150) < .90:
+    radius, required = (4, .98) if long_rule else (2, .90)
+    near = cv2.erode(reference, np.ones((2 * radius + 1,) * 2, np.uint8))
+    if np.mean(near[yy+pad+sy, xx+pad+sx] < 150) < required:
         return False
     # A separate pen stroke parallel to an intact rule must survive. At a
     # displaced rule its former location in the photograph has grown lighter.
@@ -530,7 +569,7 @@ def _camera_marks(rgb, ref, paper):
     contours = cv2.findContours(body, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
     for contour in contours:
         x, y, w, h = cv2.boundingRect(contour)
-        if max(w, h) < 10 or w * h < 30:
+        if max(w, h) < _MIN_CAMERA_STROKE_LENGTH or w * h < 30:
             continue
         region = np.s_[y : y + h, x : x + w]
         enclosed = np.zeros((h, w), np.uint8)
@@ -572,7 +611,7 @@ def _max_channel(rgb):
     return cv2.max(cv2.max(r, g), b)
 
 
-def find_marks(image, blank=None):
+def find_marks(image, blank=None, *, visible=None):
     rgb = np.asarray(image.convert("RGB"))
     if blank is not None:
         if blank.size != image.size:
@@ -583,6 +622,10 @@ def find_marks(image, blank=None):
         # edge cannot masquerade as a widespread change in paper color.
         white = cv2.inRange(ref, (236, 236, 236), (255, 255, 255))
         paper = cv2.erode(white, np.ones((9, 9), np.uint8)) != 0
+        if visible is not None:
+            # The warp fills missing margins with white. They are not paper
+            # samples, even when the template is unprinted at those pixels.
+            paper &= visible
         if np.count_nonzero(paper & (original_error > 5)) > 0.10 * np.count_nonzero(
             paper
         ):

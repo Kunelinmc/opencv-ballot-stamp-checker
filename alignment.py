@@ -529,18 +529,20 @@ def _refine_paper_warp(rgb, size, pixels, planar, zones, min_score, paper=None, 
                & (camera[..., 1] >= 0) & (camera[..., 1] <= rgb.shape[0] - 1))
     if not np.all(visible if zones is None else visible[zones != 0]):
         return planar
+    camera_visible = None if visible.all() else visible
     if paper is not None:
         coverage = cv2.remap(paper, camera, None, cv2.INTER_LINEAR)
         if not _paper_covers(coverage, zones):
             return planar
-        visible &= coverage == 255
+        visible = visible & (coverage == 255)
     corrected = cv2.remap(rgb, camera, None, cv2.INTER_LINEAR, borderValue=(255, 255, 255))
     score = _contrast_agreement(contrast, _print_contrast(_neutral_print(corrected, printed_red)),
                                 _printed_paper(visible, paper))
     if score < max(.97, min_score, baseline + .02):
         return planar
     return Alignment(Image.fromarray(corrected), planar.matrix, score,
-                     f"已依局部印刷框線校正，框線吻合 {score:.0%}。", offsets=offsets)
+                     f"已依局部印刷框線校正，框線吻合 {score:.0%}。", offsets=offsets,
+                     visible=camera_visible)
 
 
 def _keep_rim_ink(rgb, cleaned, mask, contour, small, desk):
@@ -1055,12 +1057,12 @@ def _align_once(rgb, flat, luminance_plane, min_score, zones, sample_ecc, try_lo
     # Warp source coverage with the same interpolation as the scan to find border fill.
     coverage = cv2.warpPerspective(np.full(rgb.shape[:2], 255, np.uint8), best.matrix, (w, h),
                                    flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=0)
-    missing = coverage < 255
-    if zones is not None:
-        missing &= zones != 0
-    if missing.any():
+    visible = coverage == 255
+    full_frame = visible.all()
+    if not full_frame and (zones is None or not visible[zones != 0].all()):
         return Alignment(None, best.matrix, best.score, "掃描範圍未涵蓋完整判讀區域，請人工複核。", incomplete=True)
-    return Alignment(best.image, best.matrix, best.score, f"已對齊空白票樣，印刷框線吻合 {best.score:.0%}。")
+    return Alignment(best.image, best.matrix, best.score, f"已對齊空白票樣，印刷框線吻合 {best.score:.0%}。",
+                     visible=None if full_frame else visible)
 
 
 def _glare_between_rules(brightness, white, paper, zones, side):

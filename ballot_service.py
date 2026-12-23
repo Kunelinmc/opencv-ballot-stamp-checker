@@ -31,8 +31,8 @@ class Progress:
     label: str
 
 
-def detect_with_reference(image, blank):
-    marks = find_marks(image, blank)
+def detect_with_reference(image, blank, visible=None):
+    marks = find_marks(image, blank, visible=visible)
     matches = is_identical_image(image, blank)
     return marks, matches
 
@@ -61,7 +61,7 @@ def prepare_ballot(source, layout: Layout | None, *, report=lambda _: None) -> P
             image, matrix, offsets = aligned.image, aligned.matrix, aligned.offsets
             fields = layout.fields()
             report(Progress(4, 5, "偵測印跡與比對章型"))
-            marks, matches = detect_with_reference(image, blank)
+            marks, matches = detect_with_reference(image, blank, aligned.visible)
     else:
         layout = None
         report(Progress(2, 5, "定位票面"))
