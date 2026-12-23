@@ -7,7 +7,6 @@ from PIL import Image, ImageTk
 from alignment import project_points
 from models import PRIVATE_SEALS, MarkKind
 
-
 TEAL = "#007568"
 BOARD = "#e4eae9"
 
@@ -20,6 +19,9 @@ class BallotCanvas(tk.Canvas):
 
         self.source_image: Image.Image | None = None
         self.photo = None
+        self._image_view = None
+        self._render_job = None
+        self._projections: dict[tuple, np.ndarray] = {}
         self.to_source = np.eye(3)
         self.offsets = None
         self.ox, self.oy = 0.0, 0.0
@@ -32,7 +34,7 @@ class BallotCanvas(tk.Canvas):
         self._active_layout = None
         self._selected: tuple[int, ...] = ()
 
-        self.bind("<Configure>", lambda _: self.fit())
+        self.bind("<Configure>", self._on_resize)
         self.bind("<MouseWheel>", lambda e: self.zoom(e, e.delta))
         windowing_system = self.tk.call("tk", "windowingsystem")
         if windowing_system == "x11":
@@ -44,6 +46,9 @@ class BallotCanvas(tk.Canvas):
             self.bind(f"<ButtonRelease-{button}>", lambda _: setattr(self, "pan", None))
 
     def set_document(self, source_image, to_source, offsets=None):
+        self._cancel_render()
+        self._image_view = None
+        self._projections.clear()
         self.source_image = source_image
         self.to_source = to_source
         self.offsets = offsets
@@ -51,6 +56,7 @@ class BallotCanvas(tk.Canvas):
         self.fit(redraw=False)
 
     def set_annotations(self, *, fields, marks, owners, active_layout, selected=()):
+        self._projections.clear()
         self._fields = fields
         self._marks = marks
         self._owners = owners
@@ -59,6 +65,10 @@ class BallotCanvas(tk.Canvas):
 
     def set_selection(self, selected):
         self._selected = tuple(selected)
+
+    def _on_resize(self, _event):
+        self.fit(redraw=False)
+        self._request_render()
 
     def fit(self, redraw=True):
         if self.source_image is None:
@@ -72,10 +82,38 @@ class BallotCanvas(tk.Canvas):
         if redraw:
             self.render()
 
+    def _request_render(self):
+        if self.source_image is not None and self._render_job is None:
+            self._render_job = self.after_idle(self._flush_render)
+
+    def _flush_render(self):
+        self._render_job = None
+        self.render()
+
+    def _cancel_render(self):
+        if self._render_job is not None:
+            self.after_cancel(self._render_job)
+            self._render_job = None
+
+    def destroy(self):
+        self._cancel_render()
+        super().destroy()
+
     def render(self):
+        self._cancel_render()
         if self.source_image is None:
             return
-        cw, ch, s = self.winfo_width(), self.winfo_height(), self.scale
+        cw, ch = self.winfo_width(), self.winfo_height()
+        view = (cw, ch, self.scale, self.ox, self.oy)
+        if view != self._image_view:
+            self._render_image(cw, ch)
+            self._image_view = view
+        self.delete("annotation")
+        if self.show_annotations.get():
+            self.draw_annotations()
+
+    def _render_image(self, cw, ch):
+        s = self.scale
         view = self.source_image.transform(
             (cw, ch),
             Image.Transform.EXTENT,
@@ -84,12 +122,19 @@ class BallotCanvas(tk.Canvas):
             fillcolor=BOARD,
         )
         self.photo = ImageTk.PhotoImage(view)
-        self.delete("all")
-        self.create_image(0, 0, image=self.photo, anchor="nw")
-        if self.show_annotations.get():
-            self.draw_annotations()
+        self.delete("background")
+        self.create_image(0, 0, image=self.photo, anchor="nw", tags="background")
 
-    def canvas_points(self, points, *, outline=False):
+    def canvas_points(self, points, *, outline=False, cache_key=None):
+        # Only the template-to-photo projection survives a change of view.
+        source = self._projections.get(cache_key)
+        if source is None:
+            source = self._project(points, outline)
+            if cache_key is not None:
+                self._projections[cache_key] = source
+        return source * self.scale + (self.ox, self.oy)
+
+    def _project(self, points, outline):
         points = np.asarray(points, np.float64)
         if outline and self.offsets is not None:
             # A long straight template edge can follow a curved line in the photo.
@@ -98,19 +143,21 @@ class BallotCanvas(tk.Canvas):
             points = np.concatenate(
                 [start + edge * (np.arange(n) / n)[:, None] for start, edge, n in zip(points, edges, pieces)]
             )
-        source = project_points(points[None], self.to_source, self.offsets)[0]
-        return source * self.scale + (self.ox, self.oy)
+        return project_points(points[None], self.to_source, self.offsets)[0]
 
-    def draw_rect(self, rect, color, dashed=False):
+    def draw_rect(self, rect, color, dashed=False, *, cache=True):
         x0, y0, x1, y1 = rect
-        corners = self.canvas_points([(x0, y0), (x1 + 1, y0), (x1 + 1, y1 + 1), (x0, y1 + 1)], outline=True)
+        corners = self.canvas_points(
+            [(x0, y0), (x1 + 1, y0), (x1 + 1, y1 + 1), (x0, y1 + 1)],
+            outline=True, cache_key=("rect", *rect) if cache else None,
+        )
         self.create_polygon(
             *corners.ravel(),
             fill="",
             outline=color,
             width=2,
             dash=(6, 4) if dashed else (),
-            tags="rect",
+            tags=("annotation", "rect"),
         )
         return corners[0]
 
@@ -119,12 +166,14 @@ class BallotCanvas(tk.Canvas):
             return
         old = self.scale
         self.scale = min(max(3, self.fit_scale), max(self.fit_scale, old * (1.35 if delta > 0 else 1 / 1.35)))
+        if self.scale == old:
+            return
         if self.scale == self.fit_scale:
-            self.fit()
+            self.fit(redraw=False)
         else:
             self.ox = event.x - (event.x - self.ox) * self.scale / old
             self.oy = event.y - (event.y - self.oy) * self.scale / old
-            self.render()
+        self._request_render()
 
     def move_view(self, event):
         if self.pan is not None and self.scale > self.fit_scale:
@@ -132,7 +181,7 @@ class BallotCanvas(tk.Canvas):
             self.ox += event.x - x
             self.oy += event.y - y
             self.pan = event.x, event.y
-            self.render()
+            self._request_render()
 
     def focus_box(self, box):
         x0, y0, x1, y1 = box
@@ -145,14 +194,15 @@ class BallotCanvas(tk.Canvas):
     def draw_annotations(self):
         for i, field in enumerate(self._fields, 1):
             if self._active_layout is not None:
-                for points, outer in self._active_layout.outlines[i - 1]:
+                for j, (points, outer) in enumerate(self._active_layout.outlines[i - 1]):
                     if len(points) == 1:
                         x, y = points[0]
                         anchor = self.draw_rect((x, y, x, y), "#607782", dashed=True)
                     else:
-                        boundary = self.canvas_points(points + 0.5, outline=True)
+                        boundary = self.canvas_points(points + 0.5, outline=True, cache_key=("zone", i, j))
                         anchor = boundary[0]
-                        self.create_line(*boundary.ravel(), *anchor, fill="#607782", width=2, dash=(6, 4))
+                        self.create_line(*boundary.ravel(), *anchor, fill="#607782", width=2,
+                                         dash=(6, 4), tags="annotation")
                     if outer:
                         self.draw_field_label(i, anchor)
             else:
@@ -168,16 +218,19 @@ class BallotCanvas(tk.Canvas):
                 color = "#a43137"
             x, y = self.draw_rect(m.box, color)
             if len(self._marks) <= 15 or idx in selection:
-                self.create_text(x, y, text=f"#{idx + 1}", fill=color, anchor="sw", font=(self.font_family, 10, "bold"))
+                self.create_text(x, y, text=f"#{idx + 1}", fill=color, anchor="sw",
+                                 font=(self.font_family, 10, "bold"), tags="annotation")
             if idx in selection:
+                # The selection margin depends on zoom, unlike the mark itself.
                 x0, y0, x1, y1 = m.box
                 self.draw_rect(
                     (x0 - 4 / self.scale, y0 - 4 / self.scale, x1 + 4 / self.scale, y1 + 4 / self.scale),
                     color,
                     dashed=True,
+                    cache=False,
                 )
 
     def draw_field_label(self, number, anchor):
         x, y = anchor
         self.create_text(x + 3, y + 2, text=f"欄 {number}", anchor="nw", fill="#385363",
-                         font=(self.font_family, 10, "bold"))
+                         font=(self.font_family, 10, "bold"), tags="annotation")
