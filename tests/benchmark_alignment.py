@@ -1,7 +1,6 @@
 """Compare the original solver with frame-first alignment and early layout rejection."""
 import argparse
 import csv
-from contextlib import nullcontext
 from pathlib import Path
 from statistics import median
 from time import perf_counter
@@ -17,6 +16,7 @@ def measure(path, layout, use_rules):
     route = "identity"
     elapsed = 0
     rules = alignment._align_by_rules
+    layout_mismatch = alignment._layout_mismatch
 
     def attempt(*args):
         nonlocal route
@@ -26,6 +26,14 @@ def measure(path, layout, use_rules):
             route = "rules+warp" if result.offsets is not None else "rules"
         return result
 
+    def check_layout(*args):
+        nonlocal route
+        # The baseline bypasses early rejection and continues to the original solver.
+        result = layout_mismatch(*args) if use_rules else None
+        if result is not None:
+            route = "layout_mismatch"
+        return result
+
     def timed(*args, **kwargs):
         nonlocal elapsed
         start = perf_counter()
@@ -33,9 +41,8 @@ def measure(path, layout, use_rules):
         elapsed = (perf_counter() - start) * 1000
         return result
 
-    # The baseline must reach the original solver even if the new shortcut rejects the photo.
-    baseline = nullcontext() if use_rules else patch.object(alignment, "_layout_mismatch", lambda *args: None)
-    with (baseline, patch.object(alignment, "_align_by_rules", attempt),
+    with (patch.object(alignment, "_layout_mismatch", check_layout),
+          patch.object(alignment, "_align_by_rules", attempt),
           patch.object(ballot_service, "align_to_template", timed)):
         start = perf_counter()
         ballot = ballot_service.prepare_ballot(path, layout)

@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from app import BallotPanel
-from tests.helpers import new_test_root, wait_for_ballot
+from tests.helpers import BLANK_TEMPLATE, new_test_root, wait_for_ballot
 
 
 class WebcamTests(unittest.TestCase):
@@ -17,7 +17,11 @@ class WebcamTests(unittest.TestCase):
         self.root.withdraw()
         self.addCleanup(self.root.destroy)
         self.panel = BallotPanel(self.root)
+        self.panel.load(BLANK_TEMPLATE)
         wait_for_ballot(self.panel)
+        self.original = self.panel.source_image
+        self.assertIsNotNone(self.original)
+        self.original_result = self.panel.result
         self.device = Mock()
         self.device.isOpened.return_value = True
         self.frame = np.full((48, 64, 3), (10, 60, 200), dtype=np.uint8)
@@ -34,6 +38,12 @@ class WebcamTests(unittest.TestCase):
             self.root.update()
             time.sleep(0.01)
         self.assertTrue(condition())
+
+    def assert_ballot_preserved(self):
+        self.assertFalse(self.panel._jobs.busy)
+        self.assertIs(self.panel.source_image, self.original)
+        self.assertIs(self.panel.result, self.original_result)
+        self.assertEqual(self.panel.document_name.get(), BLANK_TEMPLATE.name)
 
     def test_capture_passes_full_colour_frame_to_panel(self):
         self.panel.webcam_button.invoke()
@@ -56,7 +66,6 @@ class WebcamTests(unittest.TestCase):
             return self.device
 
         self.open_device.side_effect = open_slowly
-        original = self.panel.source_image
         self.panel.webcam_button.invoke()
         self.assertTrue(started.wait(2))
         dialog = self.panel.webcam
@@ -66,7 +75,7 @@ class WebcamTests(unittest.TestCase):
         dialog.destroy()
         resume.set()
         self.assertTrue(self.released.wait(2))
-        self.assertIs(self.panel.source_image, original)
+        self.assert_ballot_preserved()
         self.panel.webcam_button.invoke()
         self.wait_for(lambda: str(self.panel.webcam.shutter["state"]) == "normal")
         self.released.clear()
@@ -85,14 +94,13 @@ class WebcamTests(unittest.TestCase):
             return True, self.frame
 
         self.device.read.side_effect = read_frame
-        original = self.panel.source_image
         self.panel.webcam_button.invoke()
         dialog = self.panel.webcam
         self.wait_for(lambda: str(dialog.shutter["state"]) == "normal")
         disconnected.set()
         self.wait_for(lambda: str(dialog.shutter["state"]) == "disabled")
         dialog.shutter.invoke()
-        self.assertIs(self.panel.source_image, original)
+        self.assert_ballot_preserved()
         self.assertTrue(self.released.wait(2))
 
     @patch("webcam.monotonic", return_value=100.0)
@@ -101,7 +109,6 @@ class WebcamTests(unittest.TestCase):
         frames.put((True, self.frame))
         self.device.read.side_effect = frames.get
         self.addCleanup(frames.put, (False, None))
-        original = self.panel.source_image
         self.panel.open_webcam()
         dialog = self.panel.webcam
         self.wait_for(lambda: dialog.shutter.instate(["!disabled"]))
@@ -114,11 +121,10 @@ class WebcamTests(unittest.TestCase):
         self.wait_for(lambda: dialog.shutter.instate(["!disabled"]))
         clock.return_value += 4
         dialog.shutter.invoke()  # Click before Tk runs the next preview refresh.
-        self.assertIs(self.panel.source_image, original)
+        self.assert_ballot_preserved()
         self.assertTrue(dialog.shutter.instate(["disabled"]))
 
     def test_open_failure_or_empty_stream_disables_capture_and_preserves_ballot(self):
-        original = self.panel.source_image
         for opened in (False, True):
             with self.subTest(opened=opened):
                 self.released.clear()
@@ -129,7 +135,7 @@ class WebcamTests(unittest.TestCase):
                 self.wait_for(lambda: "無法" in str(dialog.preview["text"]))
                 self.assertEqual(str(dialog.shutter["state"]), "disabled")
                 dialog.shutter.invoke()
-                self.assertIs(self.panel.source_image, original)
+                self.assert_ballot_preserved()
                 self.assertTrue(self.released.wait(2))
                 dialog.destroy()
 

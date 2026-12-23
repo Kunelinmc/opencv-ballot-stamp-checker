@@ -8,7 +8,7 @@ from PIL import Image
 
 from detect import read_vote, zone_shares
 from layout import load_layout, zones_from_mask
-from models import Mark
+from models import Mark, MarkKind, VoteStatus
 from tests.helpers import LAYOUT, NAMES
 
 
@@ -57,6 +57,29 @@ class ZoneMaskTests(unittest.TestCase):
         reading = read_vote(marks, self.fields, zones=self.layout.labels)
         self.assertEqual(reading.assignments, ((NAMES[0], NAMES[1]),))
         self.assertEqual(reading.status, "需複核")
+
+    def test_ownership_uses_ink_pixels_at_both_thresholds(self):
+        # This V2 box spans 40 columns each of candidate 1, gutter and candidate 2.
+        # Keep the box fixed and distribute exactly 100 ink pixels across it.
+        box = (926, 120, 1045, 121)
+        for first, second, hits, owner in (
+            (59, 1, NAMES[:1], None),
+            (60, 1, NAMES[:1], NAMES[0]),
+            (60, 2, NAMES[:2], None),
+        ):
+            with self.subTest(first=first, second=second):
+                outside = 100 - first - second
+                pixels = np.zeros((2, 120), dtype=bool)
+                pixels[:, :40].flat[:first] = True
+                pixels[:, 40:80].flat[:outside] = True
+                pixels[1, -second:] = True
+                mark = Mark(box, MarkKind.OFFICIAL, 80.0, pixels)
+                shares = zone_shares(mark, self.layout.labels, len(self.fields))
+                np.testing.assert_allclose(shares, [outside / 100, first / 100, second / 100, 0])
+                reading = read_vote([mark], self.fields, zones=self.layout.labels)
+                self.assertEqual(reading.assignments, (hits,))
+                self.assertEqual(reading.owners, (owner,))
+                self.assertEqual(reading.status, VoteStatus.VALID if owner else VoteStatus.REVIEW)
 
     def test_mark_outside_every_zone(self):
         mark = Mark((595, 120, 655, 180), "圈選章", 80.0)  # in the legend

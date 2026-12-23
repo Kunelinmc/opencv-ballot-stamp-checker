@@ -99,11 +99,22 @@ class AlignmentTests(unittest.TestCase):
         rejection = Alignment(None, None, .5, "layout mismatch")
         with (patch.object(alignment, "_align_by_rules", return_value=None),
               patch.object(alignment, "_layout_mismatch", return_value=rejection)):
-            original, *_ = benchmark_alignment.measure(photo, self.layout, use_rules=False)
-            current, *_ = benchmark_alignment.measure(photo, self.layout, use_rules=True)
+            original, baseline_route, *_ = benchmark_alignment.measure(photo, self.layout, use_rules=False)
+            current, route, *_ = benchmark_alignment.measure(photo, self.layout, use_rules=True)
+        self.assertEqual(baseline_route, "original")
+        self.assertEqual(route, "layout_mismatch")
         self.assertEqual(original.summary.state, VoteStatus.VALID)
         self.assertEqual(current.retake.code, RetakeCode.ALIGN_FAILED)
         self.assertNotEqual(benchmark_alignment.decisions(original), benchmark_alignment.decisions(current))
+
+    def test_benchmark_records_fallback_when_layout_probe_is_inconclusive(self):
+        photo = ImageOps.expand(self.layout.template, 50, "white")
+        with (patch.object(alignment, "_align_by_rules", return_value=None),
+              patch.object(alignment, "_layout_mismatch", return_value=None) as probe):
+            ballot, route, *_ = benchmark_alignment.measure(photo, self.layout, use_rules=True)
+        probe.assert_called_once()
+        self.assertEqual(route, "fallback")
+        self.assertTrue(ballot.alignment.ok)
 
     def test_small_warped_ballot_recovers_with_and_without_background(self):
         page = np.array(self.layout.template)
