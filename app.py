@@ -223,7 +223,8 @@ class BallotPanel(tk.Frame):
         if self.webcam is not None and self.webcam.winfo_exists():
             self.webcam.lift()
             return
-        self.webcam = WebcamDialog(self, lambda image: self.install_image("Webcam 拍攝", image))
+        previous = self.webcam.preferred_camera if self.webcam is not None else None
+        self.webcam = WebcamDialog(self, lambda image: self.install_image("Webcam 拍攝", image), previous)
 
     def load(self, path):
         self.install_image(path)

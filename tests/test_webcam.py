@@ -9,6 +9,7 @@ import numpy as np
 
 from app import BallotPanel
 from tests.helpers import BLANK_TEMPLATE, new_test_root, wait_for_ballot
+from webcam import _Camera
 
 
 class WebcamTests(unittest.TestCase):
@@ -31,6 +32,10 @@ class WebcamTests(unittest.TestCase):
         factory = patch("cv2.VideoCapture", return_value=self.device)
         self.addCleanup(factory.stop)
         self.open_device = factory.start()
+        self.manual = [_Camera(i) for i in range(10)]
+        choices = patch("webcam._camera_choices", return_value=self.manual)
+        self.addCleanup(choices.stop)
+        self.choices = choices.start()
 
     def wait_for(self, condition):
         deadline = time.monotonic() + 5
@@ -44,6 +49,103 @@ class WebcamTests(unittest.TestCase):
         self.assertIs(self.panel.source_image, self.original)
         self.assertIs(self.panel.result, self.original_result)
         self.assertEqual(self.panel.document_name.get(), BLANK_TEMPLATE.name)
+
+    def select_camera(self, dialog, position):
+        dialog.selector.current(position)
+        dialog.selector.event_generate("<<ComboboxSelected>>")
+        self.wait_for(lambda: dialog.shutter.instate(["!disabled"]))
+
+    def test_reload_and_switch_while_previous_read_is_blocked(self):
+        blocked, resume = Event(), Event()
+        self.addCleanup(resume.set)
+
+        def stall():
+            blocked.set()
+            resume.wait(15)
+            return True, np.zeros_like(self.frame)
+
+        self.device.read.side_effect = stall
+        second = Mock()
+        second.read.return_value = (True, self.frame)
+        self.open_device.side_effect = [self.device, second]
+        self.panel.open_webcam()
+        dialog = self.panel.webcam
+        self.wait_for(lambda: blocked.is_set() and dialog.reload.instate(["!disabled"]))
+        dialog.reload.invoke()
+        self.wait_for(lambda: dialog.selector.instate(["!disabled"]))
+        self.assertTrue(dialog.reload.instate(["!disabled"]))
+        self.select_camera(dialog, 2)
+        self.open_device.assert_called_with(2, cv2.CAP_ANY)
+        self.assertFalse(self.released.is_set())
+        resume.set()
+        self.assertTrue(self.released.wait(2))
+        self.assertEqual(self.open_device.call_count, 2)
+        np.testing.assert_array_equal(np.asarray(dialog.frame), self.frame[:, :, ::-1])
+
+    @patch("webcam.REOPEN_TIMEOUT_SECONDS", 0.1)
+    def test_same_device_waits_for_release_and_can_retry_after_timeout(self):
+        closing, resume = Event(), Event()
+        self.addCleanup(resume.set)
+
+        def slow_release():
+            closing.set()
+            resume.wait(10)
+            self.released.set()
+
+        self.device.release.side_effect = slow_release
+        self.panel.open_webcam()
+        dialog = self.panel.webcam
+        self.wait_for(lambda: dialog.shutter.instate(["!disabled"]))
+        dialog.reload.invoke()
+        self.wait_for(lambda: closing.is_set() and "尚未釋放" in str(dialog.preview["text"]))
+        self.open_device.assert_called_once()
+        self.assertTrue(dialog.shutter.instate(["disabled"]))
+        self.assertTrue(dialog.reload.instate(["!disabled"]))
+        resume.set()
+        self.assertTrue(self.released.wait(2))
+        dialog.reload.invoke()
+        self.wait_for(lambda: dialog.shutter.instate(["!disabled"]))
+        self.assertEqual(self.open_device.call_count, 2)
+
+    def test_manual_selection_survives_discovery_changes_and_renumbering(self):
+        builtin = _Camera(0, "Built in", "internal", cv2.CAP_DSHOW)
+        external = _Camera(2, "USB", "usb", cv2.CAP_DSHOW)
+        moved = _Camera(3, "USB", "usb", cv2.CAP_DSHOW)
+        self.choices.side_effect = [self.manual, [builtin, external], self.manual, [builtin, moved]]
+        self.panel.open_webcam()
+        dialog = self.panel.webcam
+        self.wait_for(lambda: dialog.shutter.instate(["!disabled"]))
+        self.select_camera(dialog, 2)
+        for expected in (external, self.manual[2], moved):
+            dialog.reload.invoke()
+            self.wait_for(lambda: dialog.shutter.instate(["!disabled"]))
+            self.assertEqual(dialog.selector.get(), expected.label)
+            self.open_device.assert_called_with(expected.index, expected.backend)
+
+    def test_temporary_fallback_does_not_replace_preference_on_reopen(self):
+        builtin = _Camera(0, "Built in", "internal", cv2.CAP_DSHOW)
+        external = _Camera(2, "USB", "usb", cv2.CAP_DSHOW)
+        replacement = _Camera(2, "Other", "other", cv2.CAP_DSHOW)
+        moved = _Camera(3, "USB", "usb", cv2.CAP_DSHOW)
+        self.choices.side_effect = [[builtin, external], [builtin, replacement],
+                                    [builtin, replacement, moved], [builtin, replacement, moved]]
+        self.panel.open_webcam()
+        dialog = self.panel.webcam
+        self.wait_for(lambda: dialog.shutter.instate(["!disabled"]))
+        self.select_camera(dialog, 1)
+        dialog.reload.invoke()
+        self.wait_for(lambda: dialog.shutter.instate(["!disabled"]))
+        self.assertEqual(dialog.selector.get(), builtin.label)
+        dialog.destroy()
+        self.panel.open_webcam()
+        reopened = self.panel.webcam
+        self.wait_for(lambda: reopened.shutter.instate(["!disabled"]))
+        self.assertEqual(reopened.selector.get(), moved.label)
+        self.open_device.assert_called_with(moved.index, moved.backend)
+        self.select_camera(reopened, 1)
+        reopened.reload.invoke()
+        self.wait_for(lambda: reopened.shutter.instate(["!disabled"]))
+        self.assertEqual(reopened.selector.get(), replacement.label)
 
     def test_capture_passes_full_colour_frame_to_panel(self):
         self.panel.webcam_button.invoke()
@@ -60,7 +162,7 @@ class WebcamTests(unittest.TestCase):
     def test_cancel_while_camera_is_starting_preserves_ballot_and_can_reopen(self):
         started, resume = Event(), Event()
 
-        def open_slowly(index):
+        def open_slowly(index, backend=cv2.CAP_ANY):
             started.set()
             resume.wait(3)
             return self.device

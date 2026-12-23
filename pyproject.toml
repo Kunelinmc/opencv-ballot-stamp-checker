@@ -12,6 +12,9 @@ dependencies = [
     "Pillow>=10.0.1",
 ]
 
+[project.optional-dependencies]
+webcam = ["cv2-enumerate-cameras>=1.4,<2"]
+
 [tool.hatch.build]
 only-include = [
     "models.py",
