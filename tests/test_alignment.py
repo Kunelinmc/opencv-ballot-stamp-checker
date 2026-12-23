@@ -11,7 +11,7 @@ from ballot_service import prepare_ballot
 from layout import load_layout
 from models import Alignment, Layout, MarkKind, RetakeCode, VoteStatus
 from tests import benchmark_alignment
-from tests.helpers import LAYOUT, mismatched_form, photograph
+from tests.helpers import ASSETS, LAYOUT, mismatched_form, photograph
 
 
 def stamp(page, x, y, radius=29, thickness=3):
@@ -26,6 +26,22 @@ class AlignmentTests(unittest.TestCase):
     def setUpClass(cls):
         cls.layout = load_layout(LAYOUT)
 
+    def test_local_photo_samples_align_with_complete_zones(self):
+        samples = ASSETS / "samples"
+        photos = sorted(p for p in samples.glob("*") if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg"))
+        if not photos:
+            self.skipTest("No local camera samples in assets/samples")
+        for path in photos:
+            with self.subTest(photo=path.name):
+                ballot = prepare_ballot(path, self.layout)
+                fit = ballot.alignment
+                self.assertTrue(fit.ok, fit.message)
+                self.assertIsNone(ballot.retake)
+                self.assertGreaterEqual(fit.score, alignment.ALIGN_MIN_SCORE)
+                self.assertEqual(fit.image.size, self.layout.size)
+                if fit.visible is not None:
+                    self.assertTrue(fit.visible[self.layout.labels != 0].all())
+
     def test_registered_scan_keeps_original_pixels(self):
         page = self.layout.template.copy()
         with patch.object(alignment, "_align_by_rules") as rules:
@@ -33,6 +49,46 @@ class AlignmentTests(unittest.TestCase):
         rules.assert_not_called()
         self.assertTrue(result.ok)
         self.assertTrue(np.array_equal(np.asarray(result.image), np.asarray(page)))
+
+    def test_clipped_blank_margin_can_use_the_frame_solver(self):
+        template = self.layout.template
+        photo = template.crop((0, 20, template.width, template.height))
+        with patch.object(alignment, "_feature_homography", side_effect=AssertionError("ORB")):
+            fit = align_to_template(photo, template, zones=self.layout.labels)
+        self.assertTrue(fit.ok, fit.message)
+        self.assertFalse(fit.visible[0].any())
+        self.assertTrue(fit.visible[self.layout.labels != 0].all())
+
+    def test_global_match_does_not_hide_a_missing_zone_frame(self):
+        page = np.array(self.layout.template)
+        # A small extra zone has very little weight in the global edge score.
+        cv2.rectangle(page, (200, 200), (240, 240), (0,) * 3, 2)
+        labels = self.layout.labels.copy()
+        labels[202:239, 202:239] = 4
+        fit = align_to_template(self.layout.template, Image.fromarray(page), zones=labels)
+        self.assertFalse(fit.ok)
+        self.assertGreater(fit.score, .99)
+        self.assertIn("第 4 欄", fit.message)
+
+    def test_excluded_margin_cannot_turn_a_scan_into_an_exact_blank(self):
+        page = np.array(self.layout.template)
+        page[:20] = 65
+        ballot = prepare_ballot(Image.fromarray(page), self.layout)
+        self.assertIsNone(ballot.retake)
+        self.assertFalse(ballot.matches_blank)
+        self.assertEqual(ballot.summary.state, VoteStatus.REVIEW)
+
+    def test_wide_red_edge_stroke_still_requires_review(self):
+        page = np.array(self.layout.template)
+        stamp(page, 900, 142)
+        for thickness in (14, 15):
+            with self.subTest(thickness=thickness):
+                page[:thickness, 100:550] = (165, 30, 40)
+                ballot = prepare_ballot(Image.fromarray(page), self.layout)
+                self.assertIsNone(ballot.retake)
+                self.assertCountEqual([m.kind for m in ballot.marks],
+                                      [MarkKind.IMAGE_EDGE, MarkKind.OFFICIAL])
+                self.assertEqual(ballot.summary.state, VoteStatus.REVIEW)
 
     def test_missing_bottom_margin_does_not_darken_paper_or_hide_red_ink(self):
         # The candidate areas are complete. Only the unprinted margin is clipped.
@@ -202,7 +258,7 @@ class AlignmentTests(unittest.TestCase):
             with (self.subTest(case=case),
                   patch.object(alignment, "_seed_correlation", return_value=.2),
                   patch.object(alignment, "_coarse_ecc", side_effect=outcome)):
-                self.assertIsNone(alignment._layout_mismatch(flat, Mock(return_value=lum), None))
+                self.assertIsNone(alignment._layout_mismatch(flat, Mock(return_value=lum)))
 
     def test_printed_frames_align_rotated_photos_without_orb_or_ecc(self):
         template = self.layout.template
@@ -273,7 +329,7 @@ class AlignmentTests(unittest.TestCase):
             stamp(page, x, 142)
         photo, _ = photograph(Image.fromarray(page), [(97, 85), (1115, 60), (1030, 730), (148, 711)],
                               (1231, 803))
-        with patch.object(alignment, "_refine_paper_warp", wraps=alignment._refine_paper_warp) as warp:
+        with patch.object(alignment, "_refine_local_warp", wraps=alignment._refine_local_warp) as warp:
             ballot = prepare_ballot(photo, self.layout)
         self.assertFalse(warp.called)
         self.assertIsNone(ballot.offsets)
@@ -288,7 +344,7 @@ class AlignmentTests(unittest.TestCase):
         # The fallback's earlier score included the two stamps. No geometric
         # correction can improve the neutral print on this exact grid.
         planar = Alignment(Image.fromarray(page), np.eye(3), .95, "")
-        result = alignment._refine_paper_warp(page, template.size, template.tobytes(),
+        result = alignment._refine_local_warp(page, template.size, template.tobytes(),
                                               planar, self.layout.labels, .85)
         self.assertIs(result, planar)
 
@@ -307,7 +363,7 @@ class AlignmentTests(unittest.TestCase):
                 else:
                     score = .70 if failure == "weak print" else .86
                     fault = patch.object(alignment, "_contrast_agreement", return_value=score)
-                with (fault, patch.object(alignment, "_refine_paper_warp", side_effect=lambda *a, **kw: a[3]) as warp,
+                with (fault, patch.object(alignment, "_refine_local_warp", side_effect=lambda *a, **kw: a[3]) as warp,
                       patch.object(alignment, "_feature_homography", wraps=alignment._feature_homography) as orb):
                     result = align_to_template(photo, template, zones=self.layout.labels)
                 self.assertTrue(orb.called)
@@ -324,7 +380,7 @@ class AlignmentTests(unittest.TestCase):
         self.assertTrue(result.incomplete)
         with patch.object(alignment, "_contrast_agreement", return_value=.98):
             fit = alignment._align_by_rules(np.asarray(photo), template, template.tobytes(),
-                                            .99, self.layout.labels, None)
+                                            .99, self.layout.labels)
         self.assertIsNone(fit)
 
     def test_registered_scan_preserves_a_printed_outer_frame(self):
@@ -348,11 +404,29 @@ class AlignmentTests(unittest.TestCase):
         page[:16] = (65, 65, 65)
         zones = cv2.resize(self.layout.labels, template.size, interpolation=cv2.INTER_NEAREST)
         zones[3:8, 100:120] = 1
-        result = align_to_template(Image.fromarray(page), template, zones=zones)
-        self.assertFalse(result.ok)
-        self.assertTrue(result.incomplete, result.message)
+        # A clipped blank row adds warp padding before the visible strip.
+        for crop in (0, 1):
+            with self.subTest(crop=crop):
+                result = align_to_template(Image.fromarray(page[crop:]), template, zones=zones)
+                self.assertFalse(result.ok)
+                self.assertTrue(result.incomplete, result.message)
 
-    def test_paper_mask_excludes_desk_but_keeps_ink_and_checks_zone_coverage(self):
+    def test_sloping_camera_edge_checks_the_whole_visible_band(self):
+        template = Image.new("RGB", (360, 220), "white")
+        y, x = np.indices(template.size[::-1])
+        depth = y - (1 + x // 24)
+        page = np.array(template)
+        strip = (depth >= 0) & (depth < 12)
+        page[strip] = 65
+        fit = Alignment(Image.fromarray(page), np.eye(3), 1., "", visible=depth >= 0)
+        zones = np.uint8(y > 150)
+        result = alignment._check_registration(fit, template, zones)
+        self.assertTrue(result.ok)
+        self.assertFalse(result.visible[strip].any())
+        zones[1:3, 5:15] = 1
+        self.assertTrue(alignment._check_registration(fit, template, zones).incomplete)
+
+    def test_aligned_margin_excludes_desk_but_keeps_ink_and_checks_zone_coverage(self):
         template = self.layout.template.resize((800, 560))
         page = np.asarray(template).copy()
         cv2.circle(page, (102, 32), 10, (170, 25, 40), 3)
@@ -368,6 +442,7 @@ class AlignmentTests(unittest.TestCase):
         self.assertTrue(result.ok, result.message)
         aligned = np.asarray(result.image)
         self.assertGreater(aligned[:7].min(), 230)
+        self.assertFalse(result.visible[:7, 100].any())
         self.assertGreater(alignment.red_ink(aligned[18:47, 87:118])[0].sum(), 150)
         np.testing.assert_array_equal(np.asarray(photo), desk)
         # The added zone falls inside the photograph, but outside the sheet.
@@ -376,13 +451,41 @@ class AlignmentTests(unittest.TestCase):
         self.assertFalse(clipped.ok)
         self.assertTrue(clipped.incomplete, clipped.message)
 
-    def test_two_similar_sheets_do_not_select_a_background_mask(self):
-        scene = np.full((240, 400, 3), (100, 70, 45), np.uint8)
-        scene[20:220, 10:190] = 230
-        scene[20:220, 210:390] = 235
-        rgb, mask = alignment.isolate_paper(scene)
-        self.assertIsNone(mask)
-        self.assertIs(rgb, scene)
+    def test_tightly_framed_grid_keeps_all_cells_and_ink(self):
+        # The stub is the largest bright rectangle. The other cells and
+        # their ink must survive even when no outer paper margin is visible.
+        page = np.full((480, 640, 3), 200, np.uint8)
+        for x in (0, 230, 365, 500, 639):
+            cv2.line(page, (x, 0), (x, 479), (10,) * 3, 2)
+        for y in (0, 120, 240, 360, 479):
+            left = 0 if y in (0, 479) else 230
+            cv2.line(page, (left, y), (639, y), (10,) * 3, 2)
+        template = Image.fromarray(page.copy())
+        stamp(page, 430, 60)
+        fit = align_to_template(Image.fromarray(page), template)
+        self.assertTrue(fit.ok, fit.message)
+        np.testing.assert_array_equal(fit.image, page)
+        np.testing.assert_array_equal(fit.matrix, np.eye(3))
+
+    def test_only_template_print_locates_form_among_similar_rectangles(self):
+        template = self.layout.template.resize((600, 420))
+        scene = np.full((500, 1300, 3), (100, 70, 45), np.uint8)
+        scene[40:460, 25:625] = 235
+        scene[40:460, 675:1275] = np.asarray(template)
+        fit = align_to_template(Image.fromarray(scene), template)
+        self.assertTrue(fit.ok, fit.message)
+        points = np.float32([[[20, 20], [580, 400]]])
+        observed = alignment.project_points(points, fit.matrix, fit.offsets)
+        np.testing.assert_allclose(observed, points + (675, 40), atol=1.5)
+
+    def test_no_layout_preserves_all_original_pixels_and_marks(self):
+        scene = np.full((280, 400, 3), 65, np.uint8)
+        scene[35:245, 45:355] = 235
+        stamp(scene, 22, 120, 16, 2)
+        stamp(scene, 150, 170, 20, 2)
+        ballot = prepare_ballot(Image.fromarray(scene), None)
+        np.testing.assert_array_equal(ballot.image, scene)
+        self.assertEqual(len(ballot.marks), 2)
 
     def test_ecc_samples_both_odd_grids_and_preserves_camera_coordinates(self):
         template = cv2.resize(np.asarray(self.layout.template.convert("L")), (435, 313))
@@ -438,7 +541,7 @@ class AlignmentTests(unittest.TestCase):
                   patch.object(alignment, "edge_agreement", return_value=.80),
                   patch.object(alignment, "_contrast_agreement", side_effect=scores)):
                 result = alignment._align_once(rgb, flat, Mock(return_value=flat), .85, None,
-                                               alignment._sampled_ecc, correct, None)
+                                               alignment._sampled_ecc, correct)
                 self.assertIs(result, accepted)
                 self.assertEqual(refine.call_count, 3 if failure else 2)
                 if failure:
@@ -449,7 +552,6 @@ class AlignmentTests(unittest.TestCase):
         rgb = np.full((355, 481, 3), 255, np.uint8)
         template = Image.new("RGB", (430, 310), "white")
         seed = np.float64([[1, 0, 20], [0, 1, 15], [0, 0, 1]])
-        paper = np.full(rgb.shape[:2], 255, np.uint8)
 
         def solve(t, s, matrix, *args):
             if t.shape == (155, 215):
@@ -462,7 +564,7 @@ class AlignmentTests(unittest.TestCase):
               patch.object(alignment, "_ecc_input", wraps=alignment._ecc_input) as prepare,
               patch.object(alignment, "_luminance", wraps=alignment._luminance) as luminance,
               patch.object(cv2, "findTransformECC", side_effect=solve) as ecc):
-            result = alignment._align_page(rgb, template, .85, None, paper)
+            result = alignment._align_page(rgb, template, .85, None)
         self.assertTrue(result.ok)
         self.assertEqual(result.matrix[0, 2], 22)
         self.assertEqual(prepare.call_count, 2)  # One scene and one template.
@@ -473,7 +575,6 @@ class AlignmentTests(unittest.TestCase):
         rgb = np.full((355, 481, 3), 255, np.uint8)
         template = Image.new("RGB", (430, 310), "white")
         seed = np.float64([[1, 0, 20], [0, 1, 15], [0, 0, 1]])
-        paper = np.full(rgb.shape[:2], 255, np.uint8)
         accepted = Alignment(template, seed, .98, "", offsets=np.zeros((2, 2, 2)))
         for failure in (None, "coverage", "threshold", "score", "local"):
             visible = np.ones(template.size[::-1], bool)
@@ -495,9 +596,9 @@ class AlignmentTests(unittest.TestCase):
                   patch.object(alignment._RegistrationPlane, "verify",
                                side_effect=[(s, visible if i == 0 else np.ones_like(visible))
                                             for i, s in enumerate(scores)]),
-                  patch.object(alignment, "_refine_paper_warp", side_effect=local),
+                  patch.object(alignment, "_refine_local_warp", side_effect=local),
                   patch.object(cv2, "findTransformECC", side_effect=solve) as ecc):
-                result = alignment._align_page(rgb, template, .85, None, paper)
+                result = alignment._align_page(rgb, template, .85, None)
                 self.assertIs(result, accepted)
                 calls = [call.args for call in ecc.call_args_list]
                 self.assertEqual(sum(c[0].shape == (155, 215) for c in calls), 2)

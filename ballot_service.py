@@ -1,11 +1,12 @@
 """Application service: ballot inspection pipeline, blank comparison, and review state."""
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 from PIL import Image
 
-from alignment import align_to_template, capture_issue, isolate_paper, printed_lines_match
-from detect import find_marks, read_vote
+from alignment import align_to_template, capture_issue, printed_lines_match
+from detect import find_marks, intersects, read_vote
 from layout import suggest_columns
 from models import (
     PRIVATE_SEALS,
@@ -33,13 +34,8 @@ class Progress:
 
 def detect_with_reference(image, blank, visible=None):
     marks = find_marks(image, blank, visible=visible)
-    matches = is_identical_image(image, blank)
+    matches = (visible is None or visible.all()) and is_identical_image(image, blank)
     return marks, matches
-
-
-def _paper_image(image):
-    cleaned, mask = isolate_paper(np.asarray(image.convert("RGB")))
-    return Image.fromarray(cleaned) if mask is not None else image
 
 
 def prepare_ballot(source, layout: Layout | None, *, report=lambda _: None) -> PreparedBallot:
@@ -64,12 +60,12 @@ def prepare_ballot(source, layout: Layout | None, *, report=lambda _: None) -> P
             marks, matches = detect_with_reference(image, blank, aligned.visible)
     else:
         layout = None
-        report(Progress(2, 5, "定位票面"))
-        paper = _paper_image(source)
+        report(Progress(2, 5, "準備原圖色彩"))
+        image = source.convert("RGB")
         report(Progress(3, 5, "定位候選人欄位"))
-        fields = [Field("", box) for box in suggest_columns(paper)]
+        fields = [Field("", box) for box in suggest_columns(image)]
         report(Progress(4, 5, "偵測印跡與比對章型"))
-        marks, matches = find_marks(paper), False
+        marks, matches = find_marks(image), False
 
     if not retake:
         report(Progress(5, 5, "判讀圈選位置與候選人歸屬" if layout is not None else "整理印跡供複核"))
@@ -83,24 +79,50 @@ def prepare_ballot(source, layout: Layout | None, *, report=lambda _: None) -> P
     )
 
 
+def _dark_surround(blank):
+    """Find a dark surround without counting printed rules as connections."""
+    dark = cv2.inRange(np.asarray(blank), (0, 0, 0), (124, 124, 124))
+    width = max(5, min(blank.size) // 40) | 1
+    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((width, width), np.uint8))
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(dark)
+    spans = ((stats[:, cv2.CC_STAT_WIDTH] == blank.width)
+             & (stats[:, cv2.CC_STAT_HEIGHT] == blank.height))
+    spans[0] = False
+    return spans[labels]
+
+
 def compare_blank(path, image, fields, *, report=lambda _: None):
     report(Progress(1, 4, "讀取空白票樣"))
     blank = load_photo(path)
     report(Progress(2, 4, "核對票面與印刷框線"))
     matches = is_identical_image(image.convert("RGB"), blank)
-    reference = _paper_image(blank)
-    page = reference if matches else _paper_image(image)
-    if not printed_lines_match(page, reference):
+    if not printed_lines_match(image, blank):
         raise ValueError("請使用尺寸相同且印刷框線已對齊的空白票樣。")
     # A disputed template match still disqualifies a reference as blank.
     report(Progress(3, 4, "檢查空白票樣是否已有圈印"))
     stamps = (MarkKind.OFFICIAL, MarkKind.REVERSED, MarkKind.OVERLAPPING)
-    if any((mark.template_kind or mark.kind) in stamps for mark in find_marks(reference)):
+    if any((mark.template_kind or mark.kind) in stamps for mark in find_marks(blank)):
         raise ValueError("參考圖上已偵測到圈印，請改用尚未圈選的空白票樣。")
     report(Progress(4, 4, "比對選票印跡"))
-    marks = find_marks(page, reference)
     if fields is None:
-        fields = [Field("", box) for box in suggest_columns(page)]
+        fields = [Field("", box) for box in suggest_columns(image)]
+
+    # A red stroke can be brighter than dark printing. Only suppress
+    # unclassified changes entirely on the surrounding background.
+    surround = None
+
+    def added_ink(mark):
+        nonlocal surround
+        if mark.kind != MarkKind.UNKNOWN_SHAPE or mark.template_kind or mark.pixels is None:
+            return True
+        if any(intersects(mark.box, field.box) for field in fields):
+            return True
+        if surround is None:
+            surround = _dark_surround(blank)
+        x, y, right, bottom = mark.box
+        return not surround[y:bottom + 1, x:right + 1][mark.pixels].all()
+
+    marks = [mark for mark in find_marks(image, blank) if added_ink(mark)]
     return marks, matches, fields
 
 

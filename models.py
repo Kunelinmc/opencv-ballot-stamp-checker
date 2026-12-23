@@ -121,9 +121,9 @@ class Alignment:
     matrix: np.ndarray | None  # 3x3, template coordinates -> scan coordinates
     score: float  # share of printed template edges found in the result
     message: str
-    incomplete: bool = False  # part of the required area lies outside the scan
+    incomplete: bool = False  # missing or unsupported pixels in the required area
     offsets: np.ndarray | None = field(default=None, repr=False, compare=False)
-    # True for samples inside the camera frame. None means full coverage.
+    # Valid input samples, excluding fill and unreliable margins. None means full coverage.
     visible: np.ndarray | None = field(default=None, repr=False, compare=False)
 
     @property

@@ -1,5 +1,5 @@
-from io import BytesIO
 import unittest
+from io import BytesIO
 
 import cv2
 import numpy as np
@@ -58,6 +58,20 @@ class BallotTests(unittest.TestCase):
                 marks, matches, _ = compare_blank(blank, ballot.image, ballot.fields)
                 self.assertEqual(matches, difference == "none")
                 self.assertEqual(len(marks), int(difference == "ink"))
+
+    def test_manual_blank_keeps_red_ink_on_dark_print_outside_fields(self):
+        sheet = self.ruled_sheet()
+        sheet[17:32, 90:160] = 40
+        blank = BytesIO()
+        Image.fromarray(sheet).save(blank, format="PNG")
+        # The added red stroke is brighter than the printed background.
+        sheet[23:26, 105:140] = (180, 30, 30)
+        marks, matches, _ = compare_blank(blank, Image.fromarray(sheet), None)
+        self.assertFalse(matches)
+        self.assertEqual(len(marks), 1)
+        mark, = marks
+        self.assertEqual(mark.kind, MarkKind.UNKNOWN_SHAPE)
+        self.assertEqual(mark.box, (105, 23, 139, 25))
 
     def test_overlapping_rings_keep_separate_boxes_and_do_not_double_count_ink(self):
         ink = (165, 30, 40)
@@ -119,7 +133,7 @@ class BallotTests(unittest.TestCase):
 
         # Neither a black rule alone nor weak contrast away from print can
         # supply the missing half of a diameter during the second check.
-        for options in (dict(stroke=False), dict(rule=False)):
+        for options in ({"stroke": False}, {"rule": False}):
             with self.subTest(**options):
                 marks = find_marks(*photograph(**options))
                 self.assertTrue(marks)
