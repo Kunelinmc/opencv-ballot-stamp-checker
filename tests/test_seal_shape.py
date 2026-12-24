@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from detect import find_marks
+from recognition import find_marks
 from tests.helpers import seal_mask
 
 

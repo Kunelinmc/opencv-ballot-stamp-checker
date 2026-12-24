@@ -7,9 +7,9 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from detect import read_vote, zone_shares
 from layout import load_layout, zones_from_mask
 from models import Layout, Mark, MarkKind, VoteStatus
+from recognition import read_vote, zone_shares
 from tests.helpers import LAYOUT, NAMES
 
 

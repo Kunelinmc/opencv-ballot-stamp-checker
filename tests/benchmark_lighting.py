@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 import alignment
-import detect
+import recognition
 from ballot_service import prepare_ballot
 from layout import load_layout
 from tests.helpers import LAYOUT
@@ -52,7 +52,7 @@ def measure(path, layout, *, normalize, template_plane, warp_reference):
         patch.object(alignment, "_template_plane", template_plane),
         patch.object(alignment, "_warp_reference", warp_reference),
         patch.object(alignment, "normalize_lighting", timed),
-        patch.object(detect, "normalize_lighting", timed),
+        patch.object(recognition, "normalize_lighting", timed),
     ):
         start = perf_counter()
         ballot = prepare_ballot(path, layout)

@@ -6,7 +6,6 @@ import numpy as np
 from PIL import Image
 
 from alignment import align_to_template, capture_issue, printed_lines_match
-from detect import find_marks, intersects, read_vote
 from layout import suggest_columns
 from models import (
     PRIVATE_SEALS,
@@ -23,6 +22,7 @@ from models import (
     is_identical_image,
     load_photo,
 )
+from recognition import find_marks, intersects, read_vote
 
 
 @dataclass(frozen=True)

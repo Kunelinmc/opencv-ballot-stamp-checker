@@ -6,7 +6,7 @@ import numpy as np
 
 import alignment
 from alignment import normalize_lighting
-from detect import _camera_ink, _paper_gain
+from recognition import _camera_ink, _paper_gain
 from tests.benchmark_lighting import make_runner, reference_lighting
 
 

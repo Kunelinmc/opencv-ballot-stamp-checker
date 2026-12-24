@@ -6,8 +6,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 from ballot_service import compare_blank, prepare_ballot
-from detect import classify_shape, find_marks, read_vote
 from models import Field, Layout, MarkKind, VoteStatus, load_photo
+from recognition import classify_shape, find_marks, read_vote
 from tests.helpers import seal_mask
 
 

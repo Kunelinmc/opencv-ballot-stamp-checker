@@ -104,7 +104,7 @@ python -m pip install ".[webcam]"
 
 ## 修改與測試
 
-程式依職責分為資料模型與讀圖（`models.py`）、影像前處理、對齊與拍攝品質檢查（`alignment.py`）、版型與分區遮罩（`layout.py`）、印跡偵測、章型分析與計票規則（`detect.py`）、辨識與複核服務（`ballot_service.py`）、互動畫布（`ballot_canvas.py`）、Webcam 拍攝對話框（`webcam.py`）與主視窗（`app.py`）。
+程式依職責分為資料模型與讀圖（`models.py`）、影像前處理、對齊與拍攝品質檢查（`alignment.py`）、版型與分區遮罩（`layout.py`）、印跡偵測、章型分析與計票規則（`recognition.py`）、辨識與複核服務（`ballot_service.py`）、互動畫布（`ballot_canvas.py`）、Webcam 拍攝對話框（`webcam.py`）與主視窗（`app.py`）。
 
 單元測試和效能測試都需要儲存庫中的 `tests/` 目錄，wheel 與 sdist 均未附帶。請從儲存庫取得完整專案，依「在本機執行」安裝相依套件後，在含有 `tests/` 的專案根目錄執行下列指令。介面測試需要可開啟 Tkinter 視窗的圖形桌面，Webcam 測試使用模擬相機。
 

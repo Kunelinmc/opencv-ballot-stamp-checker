@@ -1,5 +1,5 @@
-from io import BytesIO
 import unittest
+from io import BytesIO
 from unittest.mock import patch
 
 import cv2
@@ -7,8 +7,8 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from ballot_service import compare_blank, polar_details
-from detect import analyze_polar, find_marks, patterns, read_vote
 from models import Field, MarkKind, VoteStatus
+from recognition import analyze_polar, find_marks, patterns, read_vote
 
 
 class PolarTests(unittest.TestCase):
@@ -84,7 +84,7 @@ class PolarTests(unittest.TestCase):
 
     def test_polar_cannot_override_template_or_reverse_its_direction(self):
         for template in (MarkKind.UNKNOWN_SHAPE, MarkKind.REVERSED):
-            with self.subTest(template=template), patch("detect.classify_shape", return_value=template.value):
+            with self.subTest(template=template), patch("recognition.classify_shape", return_value=template.value):
                 mark, = find_marks(self.sheet())
                 self.assertEqual(mark.kind, MarkKind.UNKNOWN_SHAPE)
                 if template == MarkKind.UNKNOWN_SHAPE:

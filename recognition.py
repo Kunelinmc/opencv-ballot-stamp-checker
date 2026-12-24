@@ -6,29 +6,9 @@ from math import atan2, cos, degrees, radians, sin
 import cv2
 import numpy as np
 
-from alignment import (
-    ALIGN_MIN_SCORE,
-    align_to_template,
-    edge_agreement,
-    flatten_paper,
-    normalize_lighting,
-    printed_edges,
-    printed_lines_match,
-    project_points,
-    red_ink,
-)
-from layout import (
-    OUTSIDE,
-    load_layout,
-    parse_color,
-    suggest_columns,
-    zones_from_mask,
-)
+from alignment import normalize_lighting, red_ink
 from models import (
     PRIVATE_SEALS,
-    Alignment,
-    Field,
-    Layout,
     Mark,
     MarkKind,
     PolarResult,
@@ -36,7 +16,6 @@ from models import (
     VoteStatus,
     mask_bounds,
 )
-
 
 # Endpoint of the oblique radius in the unrotated, unreflected template.
 BRANCH_X, BRANCH_Y = -16, -24

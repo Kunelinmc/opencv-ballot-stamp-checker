@@ -20,7 +20,7 @@ only-include = [
     "models.py",
     "alignment.py",
     "layout.py",
-    "detect.py",
+    "recognition.py",
     "ballot_service.py",
     "ballot_canvas.py",
     "app.py",
