@@ -6,7 +6,7 @@ import numpy as np
 
 import alignment
 from alignment import normalize_lighting
-from detect import _paper_gain
+from detect import _camera_ink, _paper_gain
 from tests.benchmark_lighting import make_runner, reference_lighting
 
 
@@ -26,9 +26,60 @@ class LightingTests(unittest.TestCase):
                 white = np.where(count[..., None] > 5, total / np.maximum(1, count[..., None]),
                                  cv2.dilate(smooth, np.ones(window, np.uint8)))
                 expected = 255 / np.maximum(22, cv2.GaussianBlur(white, (0, 0), 4))
-                gain, divisor = _paper_gain(smooth, paper.astype(np.uint8))
+                with patch.object(cv2, "dilate", wraps=cv2.dilate) as dilate:
+                    gain, divisor = _paper_gain(smooth, paper.astype(np.uint8))
                 np.testing.assert_array_equal(gain, expected, strict=True)
                 np.testing.assert_array_equal(divisor, np.maximum(count, 1), strict=True)
+                if density == .65:
+                    self.assertLess(dilate.call_args.args[0].size, smooth.size)
+
+    def test_sparse_fill_includes_last_neighbour_on_an_odd_width_image(self):
+        # Only (0,25) and (1,25) need filling. The bright pixel at x=25
+        # is the last sample of the second window, just beyond the first.
+        paper = np.ones((80, 101), np.uint8)
+        paper[1:50, :26] = 0
+        smooth = np.full((80, 101, 3), 100, np.float32)
+        smooth[25, 25] = 255
+        expected = np.full_like(smooth, 100)
+        expected[25, 1] = 255
+        gain, _ = _paper_gain(smooth, paper)
+        np.testing.assert_array_equal(gain, 255 / cv2.GaussianBlur(expected, (0, 0), 4))
+
+    def test_camera_print_reuse_tracks_blank_edits_but_not_added_ink(self):
+        ref = np.full((85, 125, 3), 255, np.uint8)
+        rgb = np.full_like(ref, 205)
+        paper = np.ones(ref.shape[:2], bool)
+        with patch.object(cv2, "erode", wraps=cv2.erode) as erode:
+            clean = _camera_ink(rgb, ref, paper)
+            first = erode.call_count
+            rgb[35:45, 45:75] = (160, 30, 40)
+            marked = _camera_ink(rgb, ref.copy(), paper)
+            self.assertFalse(clean[4].any())
+            self.assertTrue(marked[4][40, 60])
+            self.assertEqual(erode.call_count, first)
+
+        ref[30:50, 40:80] = (200, 20, 20)
+        printed = _camera_ink(rgb, ref, paper)
+        self.assertGreater(marked[0][40, 60], 0)
+        self.assertLess(printed[0][40, 60], 0)
+        self.assertFalse(printed[4][40, 60])
+
+    def test_red_print_loss_only_runs_when_the_photo_has_darker_ink(self):
+        ref = np.full((100, 100, 3), 255, np.uint8)
+        ref[35:65, 35:65] = (220, 65, 65)
+        paper = np.ones(ref.shape[:2], bool)
+        paper[30:70, 30:70] = False
+        with patch.object(np, "hypot", wraps=np.hypot) as loss:
+            _, dark, _, _, core, _ = _camera_ink(ref, ref, paper)
+            self.assertAlmostEqual(dark[50, 50], 0, delta=.01)
+            self.assertFalse(core[50, 50])
+            loss.assert_not_called()
+        photo = ref.copy()
+        photo[40:61, 40:61] = (130, 45, 45)
+        _, dark, _, _, core, _ = _camera_ink(photo, ref, paper)
+        # Luminance loss alone is below 54. The red channel lost 90.
+        self.assertAlmostEqual(dark[50, 50], np.hypot(.299 * 90 + .701 * 20, 90), delta=.01)
+        self.assertTrue(core[50, 50])
 
     def test_red_ink_keeps_signed_excess_and_binary_mask(self):
         rgb = np.random.default_rng(14).integers(0, 256, (251, 217, 3), dtype=np.uint8)

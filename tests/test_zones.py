@@ -2,13 +2,14 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
 
 from detect import read_vote, zone_shares
 from layout import load_layout, zones_from_mask
-from models import Mark, MarkKind, VoteStatus
+from models import Layout, Mark, MarkKind, VoteStatus
 from tests.helpers import LAYOUT, NAMES
 
 
@@ -26,6 +27,26 @@ class ZoneMaskTests(unittest.TestCase):
         # The stub, legend, gutters and footer belong to no candidate.
         for x, y in ((200, 150), (625, 150), (986, 150), (1262, 150), (1400, 1020)):
             self.assertEqual(self.layout.labels[y, x], 0)
+
+    def test_fields_bound_disconnected_pixels_without_listing_every_coordinate(self):
+        labels = np.zeros((70, 100), np.uint8)
+        labels[5:30, 9:80] = 1
+        labels[10:20, 20:35] = 0
+        labels[62, 93] = 1
+        layout = Layout(("A",), labels)
+        with patch.object(np, "nonzero", wraps=np.nonzero) as coordinates:
+            self.assertEqual(layout.fields()[0].box, (9, 5, 93, 62))
+            self.assertTrue(all(c.args[0].ndim == 1 for c in coordinates.call_args_list))
+        labels[62, 93] = 0
+        self.assertEqual(layout.fields()[0].box, (9, 5, 79, 29))
+        single = Layout(("A",), np.ones((1, 1), np.uint8))
+        self.assertEqual(single.fields()[0].box, (0, 0, 0, 0))
+        thin = np.zeros((4, 101), np.uint8)
+        thin[1, :2] = 1
+        self.assertEqual(Layout(("A",), thin).fields()[0].box, (0, 1, 1, 1))
+        labels.fill(0)
+        with self.assertRaises(ValueError):
+            layout.fields()
 
     def test_mask_rejects_blended_colours(self):
         mask = np.zeros((20, 30, 3), np.uint8)

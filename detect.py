@@ -34,6 +34,7 @@ from models import (
     PolarResult,
     Reading,
     VoteStatus,
+    mask_bounds,
 )
 
 
@@ -238,10 +239,35 @@ def _paper_gain(smooth, paper):
     white = cv2.boxFilter(cv2.copyTo(smooth, paper), -1, _PAPER_WINDOW, normalize=False)
     white /= count[..., None]
     # Only fill neighbourhoods with too little visible paper.
-    sparse = (count <= 5).astype(np.uint8)
-    if cv2.countNonZero(sparse):
-        cv2.copyTo(cv2.dilate(smooth, np.ones(_PAPER_WINDOW, np.uint8)), sparse, white)
+    sparse = count <= 5
+    bounds = mask_bounds(sparse)
+    if bounds is not None:
+        # Include the full dilation neighbourhood of every missing sample.
+        left, top, right, bottom = bounds
+        rx, ry = (size // 2 for size in _PAPER_WINDOW)
+        region = np.s_[max(0, top - ry):bottom + ry + 1, max(0, left - rx):right + rx + 1]
+        fill = cv2.dilate(smooth[region], np.ones(_PAPER_WINDOW, np.uint8))
+        cv2.copyTo(fill, sparse[region].view(np.uint8), white[region])
     return 255 / np.maximum(22, cv2.GaussianBlur(white, (0, 0), 4)), count
+
+
+def _red_excess(colors):
+    return colors[:, :, 0] - np.maximum(colors[:, :, 1], colors[:, :, 2])
+
+
+@lru_cache(maxsize=1)
+def _camera_reference(shape, pixels):
+    """Local print extrema on the blank, independent of exposure and visibility."""
+    ref = np.frombuffer(pixels, np.uint8).reshape(shape)
+    reference = cv2.GaussianBlur(ref.astype(np.float32), (0, 0), 1.2)
+    # Allow for print bleed and small residual registration differences.
+    near = np.ones((11, 11), np.uint8)
+    excess = _red_excess(reference)
+    max_excess = np.maximum(0, cv2.dilate(excess, near))
+    darkest_print = cv2.erode(cv2.cvtColor(reference, cv2.COLOR_RGB2GRAY), near)
+    min_red = cv2.erode(reference[:, :, 0], near)
+    min_excess = cv2.erode(excess, near)
+    return max_excess, darkest_print, min_red, min_excess
 
 
 def _camera_ink(rgb, ref, paper):
@@ -255,17 +281,9 @@ def _camera_ink(rgb, ref, paper):
         return cv2.boxFilter(cv2.copyTo(samples, paper), -1, _PAPER_WINDOW, normalize=False) / count
 
     flat = np.minimum(270, smooth * gain)
-    reference = cv2.GaussianBlur(ref.astype(np.float32), (0, 0), 1.2)
-
-    def red_excess(colors):
-        return colors[:, :, 0] - np.maximum(colors[:, :, 1], colors[:, :, 2])
-
-    # Allow for print bleed and small residual registration differences.
-    near = np.ones((11, 11), np.uint8)
-    reference_red = red_excess(reference)
-    red = red_excess(flat) - np.maximum(0, cv2.dilate(reference_red, near))
+    max_excess, darkest_print, min_red, min_excess = _camera_reference(ref.shape, ref.tobytes())
+    red = _red_excess(flat) - max_excess
     gray = cv2.cvtColor(flat, cv2.COLOR_RGB2GRAY)
-    darkest_print = cv2.erode(cv2.cvtColor(reference, cv2.COLOR_RGB2GRAY), near)
     dark = darkest_print - gray
 
     # The local noise floor rises in shadows after white balancing. Estimate
@@ -285,9 +303,10 @@ def _camera_ink(rgb, ref, paper):
     # A dark red stroke on red print can lose red-channel brightness while
     # adding little luminance contrast or red excess. Compare against the
     # darkest nearby reference red, only inside continuous printed color.
-    red_loss = cv2.erode(reference[:, :, 0], near) - flat[:, :, 0]
-    on_red = (cv2.erode(reference_red, near) > red_limit) & (dark > dark_limit / 3)
-    dark = np.where(on_red, np.hypot(dark, np.maximum(0, red_loss)), dark)
+    on_red = (min_excess > red_limit) & (dark > dark_limit / 3)
+    if on_red.any():
+        red_loss = min_red - flat[:, :, 0]
+        dark = np.where(on_red, np.hypot(dark, np.maximum(0, red_loss)), dark)
     # On unprinted paper, coincident weak color and luminance changes can
     # preserve a faint ring. The core or stamp-shape check still has to pass.
     red_body = (red > 0.5 * red_limit) | (

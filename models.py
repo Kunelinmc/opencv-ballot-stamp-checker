@@ -75,6 +75,17 @@ class Reading:
     owners: tuple[str | None, ...]
 
 
+def mask_bounds(mask: np.ndarray) -> tuple[int, int, int, int] | None:
+    """Inclusive bounds without materializing the coordinates of every set pixel."""
+    # OpenCV 4.9's boundingRect can miss the last pixel of a short run on
+    # unaligned rows. Project onto each axis to include even isolated pixels.
+    rows = np.flatnonzero(mask.any(axis=1))
+    if not rows.size:
+        return None
+    cols = np.flatnonzero(mask.any(axis=0))
+    return int(cols[0]), int(rows[0]), int(cols[-1]), int(rows[-1])
+
+
 @dataclass(frozen=True)
 class Layout:
     names: tuple[str, ...]
@@ -89,12 +100,10 @@ class Layout:
         """Bounding box of each zone, for display and for the legacy box rules."""
         result = []
         for i, name in enumerate(self.names, 1):
-            ys, xs = np.nonzero(self.labels == i)
-            result.append(
-                Field(
-                    name, (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
-                )
-            )
+            box = mask_bounds(self.labels == i)
+            if box is None:
+                raise ValueError(f"遮罩中找不到第 {i} 區。")
+            result.append(Field(name, box))
         return result
 
     @cached_property

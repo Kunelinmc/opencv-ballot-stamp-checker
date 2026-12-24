@@ -226,6 +226,32 @@ class AlignmentTests(unittest.TestCase):
         self.assertEqual(issue.code, RetakeCode.GLARE)
         self.assertIn("第 3 欄", issue.message)
 
+    def test_capture_reuses_printed_rules_but_tracks_exposure_and_layout_edits(self):
+        template = Image.new("RGB", (240, 160), "white")
+        template.paste("black", (10, 0, 13, 160))
+        labels = np.zeros((160, 240), np.uint8)
+        labels[20:140, 30:210] = 1
+        layout = Layout(("A",), labels, template)
+        page = np.full((160, 240, 3), 200, np.uint8)
+
+        def check():
+            return alignment.capture_issue(Alignment(Image.fromarray(page), np.eye(3), 1., ""), layout)
+
+        with patch.object(cv2, "morphologyEx", wraps=cv2.morphologyEx) as morphology:
+            self.assertIsNone(check())
+            first = morphology.call_count
+            cv2.circle(page, (120, 80), 9, (255,) * 3, -1)
+            self.assertEqual(check().code, RetakeCode.GLARE)
+            self.assertEqual(morphology.call_count, first)
+
+        labels[:, 90:] = 0
+        self.assertIsNone(check())
+        labels[20:140, 90:210] = 1
+        self.assertEqual(check().code, RetakeCode.GLARE)
+        # Grey excludes the spot from paper without adding a black printed rule.
+        template.paste("gray", (110, 70, 131, 91))
+        self.assertIsNone(check())
+
     def test_weak_probes_cannot_override_recoverable_or_uncertain_geometry(self):
         gray = np.zeros((520, 650), np.uint8)
         visible = np.ones_like(gray, bool)
@@ -624,6 +650,23 @@ class AlignmentTests(unittest.TestCase):
             self.assertIsNone(plane.confirm(seed))
             np.testing.assert_array_equal(plane.confirm(seed), seed)
             self.assertEqual(refine.call_count, 2)
+
+    def test_flow_mesh_matches_full_blur_at_band_seams_and_right_edge(self):
+        rng = np.random.default_rng(174)
+        # The last columns of a 50-column mesh can hit a scalar rounding path.
+        flow = rng.standard_normal((811, 800, 2), dtype=np.float32)
+        flow[::13, ::17] = 0
+        expected = cv2.GaussianBlur(flow, (0, 0), 16)[::16, ::16]
+        with (patch.object(cv2, "getNumThreads", return_value=4),
+              patch.object(cv2, "GaussianBlur", wraps=cv2.GaussianBlur) as blur):
+            actual = alignment._mesh_average(flow)
+        np.testing.assert_array_equal(actual, expected, strict=True)
+        self.assertTrue(all(call.args[0].size < flow.size for call in blur.call_args_list))
+
+        for values in (flow[:, :-1], flow[..., 0], flow[:100]):
+            with self.subTest(shape=values.shape):
+                expected = cv2.GaussianBlur(values, (0, 0), 16)[::16, ::16]
+                np.testing.assert_array_equal(alignment._mesh_average(values), expected, strict=True)
 
     def test_warp_cache_tracks_edits_to_the_blank(self):
         template = self.layout.template.resize((400, 280))

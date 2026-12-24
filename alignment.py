@@ -489,7 +489,29 @@ def _print_distance(gray):
 
 
 def _mesh_average(values):
-    return cv2.GaussianBlur(values, (0, 0), _MESH_STEP)[::_MESH_STEP, ::_MESH_STEP]
+    """Smooth the supported flow, retaining only the mesh sample locations."""
+    step = _MESH_STEP
+    height, width = values.shape[:2]
+    workers = min(4, cv2.getNumThreads(), height * width // 200_000, height)
+    # Keep the original rounding for single-channel template weights, small
+    # arrays and meshes whose last sample can land in a partial vector.
+    if workers < 2 or values.shape[2:] != (2,) or values.dtype != np.float32 or width % step:
+        return cv2.GaussianBlur(values, (0, 0), step)[::step, ::step]
+
+    # Horizontal filtering needs no overlap between row bands. Only sampled
+    # columns need the vertical pass. Pad its width to keep the final samples
+    # on OpenCV's vectorized path (the scalar tail can round differently).
+    columns = width // step
+    reduced = np.zeros((height, columns + (-columns % step), 2), np.float32)
+
+    def filter_rows(i):
+        rows = slice(height * i // workers, height * (i + 1) // workers)
+        horizontal = cv2.GaussianBlur(values[rows], (0, 1), step)
+        reduced[rows, :columns] = horizontal[:, ::step]
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(filter_rows, range(workers)))
+    return cv2.GaussianBlur(reduced, (1, 0), step)[::step, :columns]
 
 
 @lru_cache(maxsize=1)
@@ -1070,6 +1092,40 @@ def _glare_between_rules(brightness, white, paper, zones, side):
     return None
 
 
+class _CaptureReference:
+    """Fixed paper and rule statistics for the glare tests."""
+
+    def __init__(self, ref, zones):
+        self.paper = cv2.inRange(ref, (236, 236, 236), (255, 255, 255)) != 0
+        self.zone_paper = self.paper & zones
+        self.gray = cv2.cvtColor(ref, cv2.COLOR_RGB2GRAY)
+        # Inspect an area about a stamp wide, including nearby printing.
+        self.side = max(15, min(self.paper.shape) // 8) | 1
+        dark = (self.gray < 64).astype(np.uint8)
+        # Long rules stay in place even when names or portraits change.
+        length = max(5, self.side // 2)
+        horizontal = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((1, length), np.uint8))
+        vertical = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((length, 1), np.uint8))
+        self.printed = (horizontal | vertical) != 0
+        self.paper_count = self.window_sum(self.paper)
+        self.ink_count = self.window_sum(self.printed)
+        self.supported = (zones & (self.paper_count > .45 * self.side**2)
+                          & (self.ink_count > .01 * self.side**2))
+
+    def window_sum(self, values):
+        return cv2.boxFilter(values.astype(np.float32), -1, (self.side, self.side), normalize=False)
+
+
+@lru_cache(maxsize=1)
+def _capture_reference(size, pixels, zone_pixels):
+    # Cache by content so in-place edits to either the blank or its zones take
+    # effect immediately. The actual label numbers are read from the live layout.
+    w, h = size
+    ref = np.frombuffer(pixels, np.uint8).reshape(h, w, 3)
+    zones = np.frombuffer(zone_pixels, np.bool_).reshape(h, w)
+    return _CaptureReference(ref, zones)
+
+
 def capture_issue(alignment: Alignment, layout: Layout) -> Retake | None:
     """Decide whether a registered photo has enough information for a vote reading."""
     if alignment.incomplete:
@@ -1077,31 +1133,19 @@ def capture_issue(alignment: Alignment, layout: Layout) -> Retake | None:
     if not alignment.ok:
         return Retake(RetakeCode.ALIGN_FAILED.value, "請確認版型相符，將鏡頭對正整張票後重拍。")
 
-    rgb = np.asarray(alignment.image)
     template = layout.template
-    ref = np.asarray(template if template.mode == "RGB" else template.convert("RGB"))
-    paper = cv2.inRange(ref, (236, 236, 236), (255, 255, 255)) != 0
-    zone_paper = paper & (layout.labels != 0)
-    if not zone_paper.any():
+    pixels = (template if template.mode == "RGB" else template.convert("RGB")).tobytes()
+    ref = _capture_reference(template.size, pixels, (layout.labels != 0).tobytes())
+    if not ref.zone_paper.any():
         return None
+    rgb = np.asarray(alignment.image)
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     brightness = cv2.medianBlur(gray, 3)
     # Camera exposure and white balance can move a clipped plateau below 255.
-    white = np.percentile(brightness[zone_paper], 99.9)
-    reference_gray = cv2.cvtColor(ref, cv2.COLOR_RGB2GRAY)
-    # Inspect an area about a stamp wide, including printing next to the
-    # candidate zone. Intact black rules distinguish bright stock from flare.
-    side = max(15, min(paper.shape) // 8) | 1
-    dark = (reference_gray < 64).astype(np.uint8)
-    # Use long rules as witnesses. Different names or photographs on a form
-    # can change the text pixels while leaving both the rails and exposure intact.
-    length = max(5, side // 2)
-    horizontal = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((1, length), np.uint8))
-    vertical = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((length, 1), np.uint8))
-    printed = (horizontal | vertical) != 0
-
-    def window_sum(values):
-        return cv2.boxFilter(values.astype(np.float32), -1, (side, side), normalize=False)
+    white = np.percentile(brightness[ref.zone_paper], 99.9)
+    paper, printed, supported = ref.paper, ref.printed, ref.supported
+    paper_count, ink_count = ref.paper_count, ref.ink_count
+    window_sum = ref.window_sum
 
     def rule_ink(image, white_level):
         # Average across the stroke and its blurred edges. Resampling spreads
@@ -1109,16 +1153,13 @@ def capture_issue(alignment: Alignment, layout: Layout) -> Retake | None:
         band = cv2.blur(image, (11, 11))
         return window_sum(cv2.subtract(float(white_level), band) * printed)
 
-    paper_count = window_sum(paper)
-    ink_count = window_sum(printed)
     # A small contrast loss is meaningful only on a clipped plateau. Smooth
     # white stock can be close to the white point without piling up there.
     saturated = ((window_sum(paper & (brightness >= .99 * white)) >= .84 * paper_count)
                  & (window_sum(paper & (gray >= white)) >= .5 * paper_count))
     bright = window_sum(paper & (brightness >= .94 * white)) >= .84 * paper_count
-    supported = (layout.labels != 0) & (paper_count > .45 * side**2) & (ink_count > .01 * side**2)
     if not np.any(supported & bright):
-        return _glare_between_rules(brightness, white, paper, layout.labels, side)
+        return _glare_between_rules(brightness, white, paper, layout.labels, ref.side)
     # Allow one pixel of registration error at printed edges.
     darkest = cv2.erode(gray, np.ones((3, 3), np.uint8))
     rule_level = window_sum(darkest * printed) / np.maximum(1, ink_count)
@@ -1145,14 +1186,14 @@ def capture_issue(alignment: Alignment, layout: Layout) -> Retake | None:
     if faded.any():
         # Account for different rule widths on the blank and the overall
         # contrast of this photo before treating a local drop as glare.
-        expected = rule_ink(reference_gray, 255)
+        expected = rule_ink(ref.gray, 255)
         retained = rule_ink(gray, white) / np.maximum(1, expected)
         faded &= retained < .95 * np.median(retained[supported])
         kernel = np.ones((3, 3), np.uint8)
         faded = cv2.morphologyEx(faded.astype(np.uint8), cv2.MORPH_OPEN, kernel) != 0
     affected = faded | (supported & erased)
     if not affected.any():
-        return _glare_between_rules(brightness, white, paper, layout.labels, side)
+        return _glare_between_rules(brightness, white, paper, layout.labels, ref.side)
     # A window can straddle columns. Report the column with the widest affected area.
     column = np.bincount(layout.labels[affected]).argmax()
     return Retake(RetakeCode.GLARE.value, f"第 {column} 欄附近局部過曝，印刷線條對比不足。請避開反光後重拍。")
